@@ -24,7 +24,7 @@ final class LinkDeckInstructionsGateTests: XCTestCase {
 
     func testHTTPEntryGuardsAppToolsAndPublishesReceiptSchemaWithoutChangingAppArguments() async throws {
         let server = LinkDeckMCPServer()
-        let preferences = CustomInstructions(text: "実機接続の確認", isEnabled: true)
+        var preferences = CustomInstructions(text: "実機接続の確認", isEnabled: true)
         var revision = UUID()
         server.instructionsProvider = { (preferences, revision) }
         var appCalls = 0
@@ -68,7 +68,7 @@ final class LinkDeckInstructionsGateTests: XCTestCase {
         let catalog = try await send("tools/list")
         let tools = try XCTUnwrap((catalog["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let schema = try XCTUnwrap(tools.first?["inputSchema"] as? [String: Any])
-        XCTAssertEqual(Set(schema["required"] as? [String] ?? []), ["value", "instructions_receipt"])
+        XCTAssertEqual(schema["required"] as? [String], ["value"])
         XCTAssertNotNil((schema["properties"] as? [String: Any])?["instructions_receipt"])
         let blocked = try await send("tools/call", ["name": "linkdeck_app_test", "arguments": ["value": "test"]])
         XCTAssertEqual((blocked["result"] as? [String: Any])?["isError"] as? Bool, true)
@@ -83,15 +83,98 @@ final class LinkDeckInstructionsGateTests: XCTestCase {
         XCTAssertEqual(appCalls, 0)
         _ = try await send("tools/call", params)
         XCTAssertEqual(appCalls, 1)
-        _ = try await send("tools/call", params)
+        let replay = try await send("tools/call", params)
+        XCTAssertEqual((replay["result"] as? [String: Any])?["isError"] as? Bool, true)
         XCTAssertEqual(appCalls, 1)
         // Even saving identical content invalidates all previously issued receipts.
         revision = UUID()
         _ = try await send("tools/call", params)
         XCTAssertEqual(appCalls, 1)
+
+        preferences.isEnabled = false
+        revision = UUID()
+        let initialized = try await send("initialize")
+        let guidance = try XCTUnwrap((initialized["result"] as? [String: Any])?["instructions"] as? String)
+        XCTAssertFalse(guidance.contains("linkdeck_get_custom_instructions"))
+        XCTAssertFalse(guidance.contains("instructions_receipt"))
+
+        let disabledCatalog = try await send("tools/list")
+        let disabledTools = try XCTUnwrap((disabledCatalog["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+        let disabledSchema = try XCTUnwrap(disabledTools.first?["inputSchema"] as? [String: Any])
+        XCTAssertEqual(disabledSchema["required"] as? [String], ["value"])
+        XCTAssertEqual(disabledSchema as NSDictionary, schema as NSDictionary)
+        _ = try await send("tools/call", ["name": "linkdeck_app_test", "arguments": ["value": "test"]])
+        _ = try await send("tools/call", params)
+        XCTAssertEqual(appCalls, 3)
+        _ = try await send("tools/call", params, authenticated: false)
+        XCTAssertEqual(appCalls, 3)
     }
 
-    func testEveryToolCallRequiresFreshReceiptAndChangesInvalidateOutstandingReceipts() async throws {
+    func testRevisionReceiptWorksAcrossConnectedAppsUntilPreferencesAreSaved() async throws {
+        var gate = LinkDeckInstructionsGate()
+        var instructions = CustomInstructions(text: "한국어로 답변", isEnabled: true)
+        var revision = UUID()
+        let appTools = ["linkdeck_app_first__status", "linkdeck_app_second__status",
+                        "linkdeck_whisper_get_transcription_status"]
+        var forwardedTools: [String] = []
+
+        func send(_ name: String, receipt: String? = nil) async throws -> [String: Any] {
+            let arguments = receipt.map { ["instructions_receipt": $0] } ?? [:]
+            let request = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": ["name": name, "arguments": arguments]])
+            let response = await gate.response(to: request, instructions: instructions, revision: revision) { forwarded in
+                if name == "linkdeck_get_custom_instructions" || name == "linkdeck_list_buttons" {
+                    return LinkDeckMCPHandler.response(to: forwarded, buttons: [], customInstructions: instructions) { _ in "" }
+                }
+                let object = try? JSONSerialization.jsonObject(with: forwarded) as? [String: Any]
+                let params = object?["params"] as? [String: Any]
+                XCTAssertEqual(params?["arguments"] as? [String: String], [:])
+                forwardedTools.append(name)
+                return (200, Data(#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ready"}]}}"#.utf8))
+            }
+            let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+            return try XCTUnwrap(reply["result"] as? [String: Any])
+        }
+
+        func payload(_ result: [String: Any]) throws -> [String: Any] {
+            let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+            let text = try XCTUnwrap(content.first?["text"] as? String)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        }
+
+        let initial = try await send("linkdeck_get_custom_instructions")
+        let receipt = try XCTUnwrap(payload(initial)["instructions_revision_receipt"] as? String)
+        for tool in appTools + [appTools[0]] {
+            let result = try await send(tool, receipt: receipt)
+            XCTAssertNotEqual(result["isError"] as? Bool, true)
+        }
+        let unrelated = try await send("linkdeck_press_button", receipt: receipt)
+        XCTAssertEqual(unrelated["isError"] as? Bool, true)
+        let unacknowledged = try await send(appTools[0])
+        XCTAssertEqual(unacknowledged["isError"] as? Bool, true)
+        XCTAssertEqual(forwardedTools, appTools + [appTools[0]])
+
+        instructions.text = "짧게 답변"
+        revision = UUID()
+        let stale = try await send(appTools[1], receipt: receipt)
+        XCTAssertEqual(stale["isError"] as? Bool, true)
+        XCTAssertEqual(forwardedTools, appTools + [appTools[0]])
+        let latest = try payload(stale)
+        XCTAssertEqual(latest["instructions"] as? String, "짧게 답변")
+        let replacement = try XCTUnwrap(latest["instructions_revision_receipt"] as? String)
+        let retry = try await send(appTools[1], receipt: replacement)
+        XCTAssertNotEqual(retry["isError"] as? Bool, true)
+        XCTAssertEqual(forwardedTools, appTools + [appTools[0], appTools[1]])
+
+        let modified = try await send(appTools[0], receipt: replacement + "x")
+        XCTAssertEqual(modified["isError"] as? Bool, true)
+        gate = LinkDeckInstructionsGate()
+        let beforeRestart = try await send(appTools[0], receipt: replacement)
+        XCTAssertEqual(beforeRestart["isError"] as? Bool, true)
+        XCTAssertEqual(forwardedTools, appTools + [appTools[0], appTools[1]])
+    }
+
+    func testSingleUseReceiptsCannotBeReplayedAndChangesInvalidateOutstandingReceipts() async throws {
         let gate = LinkDeckInstructionsGate()
         var instructions = CustomInstructions(text: "한국어로 답변", isEnabled: true)
         var revision = UUID()
@@ -140,8 +223,23 @@ final class LinkDeckInstructionsGateTests: XCTestCase {
         XCTAssertEqual(executions, 2)
         instructions.isEnabled = false
         revision = UUID()
-        let disabled = try await receipt()
-        _ = try await send("linkdeck_press_button", ["button_id": "test", "instructions_receipt": disabled])
+        for name in ["linkdeck_get_custom_instructions", "linkdeck_list_buttons"] {
+            let response = try await send(name)
+            let content = try XCTUnwrap((response["result"] as? [String: Any])?["content"] as? [[String: Any]])
+            let text = try XCTUnwrap(content.first?["text"] as? String)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+            let preferences = name == "linkdeck_list_buttons" ? try XCTUnwrap(payload["custom_instructions"] as? [String: Any]) : payload
+            XCTAssertEqual(preferences["enabled"] as? Bool, false)
+            XCTAssertEqual(preferences["instructions"] as? String, "")
+            XCTAssertNil(preferences["instructions_receipt"])
+            XCTAssertNil(preferences["instructions_revision_receipt"])
+        }
+        _ = try await send("linkdeck_press_button", ["button_id": "test"])
+        XCTAssertEqual(executions, 3)
+
+        instructions.isEnabled = true
+        revision = UUID()
+        _ = try await send("linkdeck_press_button", ["button_id": "test"])
         XCTAssertEqual(executions, 3)
     }
 }
