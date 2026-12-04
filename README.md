@@ -20,6 +20,16 @@ Mac과 Android 휴대폰에서 버튼을 실행하고 Codex 상태를 확인하�
 
 ## ChatGPT에서 LinkDeck 제어
 
+### API 앱과 상태창
+
+Mac 또는 휴대폰 버튼에 연결한 macOS 앱의 번들에 `linkdeck.json`이 있으면
+**설정 → ChatGPT 연결 → 등록된 앱 API**에서 해당 앱의 도구를 확인하고 연결을 허용할 수 있습니다.
+승인한 앱의 도구는 LinkDeck의 ChatGPT 터널을 통해 사용할 수 있습니다.
+
+메뉴 막대의 **LinkDeck → API 앱 상태창 전환**을 선택하면 앱 이름과 상태 표시등을 볼 수 있습니다.
+창은 드래그로 옮길 수 있고 마지막 위치를 기억합니다. Mission Control에서 제자리에 표시되며
+다른 데스크톱으로 전환해도 계속 보입니다.
+
 Mac 앱 설정의 **ChatGPT 연결**에서 OpenAI Secure MCP Tunnel을 연결합니다.
 ChatGPT는 `linkdeck_list_buttons`로 등록된 버튼을 조회하고,
 `linkdeck_press_button`으로 그 버튼의 저장된 동작을 실행할 수 있습니다.

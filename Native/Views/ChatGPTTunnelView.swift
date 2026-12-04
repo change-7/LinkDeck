@@ -6,6 +6,9 @@ struct ChatGPTTunnelView: View {
     let store: LaunchpadStore
     let codex: CodexAppServerClient
     private let runner = MacActionRunner()
+    @State private var appAPIs: [RegisteredAppAPI] = []
+    @State private var copiedInstructions = false
+    @State private var manifestErrors: [String] = []
 
     @State private var logError: String?
     @State private var diagnosticSummary: LinkDeckDiagnosticSummary?
@@ -40,6 +43,46 @@ struct ChatGPTTunnelView: View {
                 }
                 diagnosticsContent
                 Divider()
+                Text("등록된 앱 API").font(.headline)
+                Text("앱에 포함된 linkdeck.json을 자동으로 확인합니다. 현재 MCP 표준 입출력 연결을 지원합니다.")
+                    .font(.callout)
+                Text("앱 API는 5분 미사용 시 종료하고 다음 요청 때 다시 연결합니다. 챗뷰는 작업과 결과 회수 후 10분 미사용 시 숨겨진 자동화 앱까지 종료합니다. 수동 사용과 진행 중인 작업은 유지합니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("등록 앱 다시 확인") { refreshAppAPIs() }
+                if appAPIs.isEmpty {
+                    Text("등록된 버튼 앱에서 API 안내 파일을 찾지 못했습니다.").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(manifestErrors, id: \.self) { error in
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+                ForEach(appAPIs) { api in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(api.manifest.name)
+                            Text(api.manifest.tools.joined(separator: ", ")).font(.caption)
+                        }
+                        Spacer()
+                        if api.approved {
+                            Text("연결 허용됨").foregroundStyle(.green)
+                            Button("허용 해제") {
+                                UserDefaults.standard.removeObject(forKey: "linkdeck.app-api." + api.bundleID)
+                                refreshAppAPIs()
+                            }
+                        } else {
+                            Button("API 연결 허용") { api.approve(); refreshAppAPIs() }
+                        }
+                    }
+                }
+                DisclosureGroup("다른 앱에 전달할 JSON 작성 요구사항") {
+                    Text(AppAPIManifest.authoringInstructions)
+                        .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    Button(copiedInstructions ? "복사됨" : "작성 요구사항과 JSON 예시 복사") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(AppAPIManifest.authoringInstructions, forType: .string)
+                        copiedInstructions = true
+                    }
+                }
+                Divider()
                 Text("처음 연결하기").font(.headline)
                 Text("1. OpenAI에서 터널을 만들고, Tunnels Read·Use 권한이 있는 런타임 키를 발급합니다.\n2. 위에 ID와 키를 입력하고 연결합니다.\n3. ChatGPT 개발자 모드에서 앱을 만들고 해당 터널을 선택합니다. 인증은 ‘없음’을 선택합니다.")
                     .font(.callout)
@@ -63,6 +106,18 @@ struct ChatGPTTunnelView: View {
         .alert("진단 로그", isPresented: Binding(get: { logError != nil }, set: { if !$0 { logError = nil } })) {
             Button("확인") { logError = nil }
         } message: { Text(logError ?? "") }
+        .onAppear { refreshAppAPIs() }
+    }
+
+    private func refreshAppAPIs() {
+        let buttons = LinkDeckMCPHandler.buttons(macPages: store.pages, phonePages: store.smartphonePages)
+        appAPIs = RegisteredAppAPI.discover(buttons: buttons)
+        manifestErrors = []
+        for id in Set(buttons.filter { $0.action.kind == .app || $0.action.kind == .appFolder }.map { $0.action.value }).sorted() {
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { continue }
+            do { _ = try RegisteredAppAPI.load(appURL: url) }
+            catch { manifestErrors.append(url.deletingPathExtension().lastPathComponent + ": " + error.localizedDescription) }
+        }
     }
 
     private var diagnosticsContent: some View {
