@@ -5,7 +5,6 @@ import SwiftUI
 @main
 struct ChatGPTMicroLaunchpadApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var store = LaunchpadStore()
     @State private var folderSyncStore = FolderPairStore()
     @AppStorage("macDarkModeEnabled") private var macDarkModeEnabled = true
     private let runner = MacActionRunner()
@@ -13,7 +12,7 @@ struct ChatGPTMicroLaunchpadApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(
-                store: store,
+                store: appDelegate.store,
                 folderSyncStore: folderSyncStore,
                 runner: runner,
                 codex: appDelegate.codex,
@@ -29,6 +28,7 @@ struct ChatGPTMicroLaunchpadApp: App {
             CommandMenu("LinkDeck") {
                 Button("설정 창 열기") { appDelegate.showMainWindow() }
                     .keyboardShortcut(",", modifiers: [.command])
+                Button("API 앱 상태창 전환") { appDelegate.toggleAPIAppsWidget() }
                 Button("단축키 권한 요청") { runner.requestAccessibilityPermission() }
             }
 
@@ -199,9 +199,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     let codex: CodexAppServerClient
     let codexActivityController: CodexActivityController
     let chatGPTTunnel = ChatGPTTunnelController()
+    private(set) lazy var store = LaunchpadStore()
     private let remoteActionRunner = MacActionRunner()
     private let connectionStarter: any CodexAppServerConnectionStarting
     private weak var mainWindow: NSWindow?
+    private var apiAppsWidget: NSPanel?
     private var statusItem: NSStatusItem?
     private var hasStartedCodexConnection = false
 
@@ -371,6 +373,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         mainWindow?.orderOut(nil)
     }
 
+    @objc func toggleAPIAppsWidget() {
+        guard !isBridgeOnly else { return }
+        if let panel = apiAppsWidget, panel.isVisible {
+            panel.orderOut(nil)
+            panel.contentView = nil
+            return
+        }
+
+        let panel = apiAppsWidget ?? APIAppsWidget.makePanel(near: mainWindow?.screen)
+        panel.contentView = NSHostingView(rootView: APIAppsWidget(store: store) { [weak self] in
+            self?.toggleAPIAppsWidget()
+        })
+        apiAppsWidget = panel
+        panel.orderFrontRegardless()
+    }
+
     static func mainApplicationWindow(in windows: [NSWindow]) -> NSWindow? {
         windows.first { !($0 is NSPanel) && $0.styleMask.contains(.titled) }
     }
@@ -490,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let menu = NSMenu()
         menu.delegate = self
         menu.addItem(withTitle: "설정 창 열기", action: #selector(openMainWindowFromMenu), keyEquivalent: "")
+        menu.addItem(withTitle: "API 앱 상태창 열기", action: #selector(toggleAPIAppsWidget), keyEquivalent: "")
         menu.addItem(withTitle: "API 앱 위치 고정", action: #selector(toggleAPIAppsPositionLock), keyEquivalent: "")
         menu.addItem(withTitle: "API 앱을 맨 뒤로 보내기", action: #selector(sendAPIAppsToBack), keyEquivalent: "")
         menu.addItem(.separator())
@@ -505,6 +524,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        let widget = menu.items.first { $0.action == #selector(toggleAPIAppsWidget) }
+        widget?.title = apiAppsWidget?.isVisible == true ? "API 앱 상태창 닫기" : "API 앱 상태창 열기"
+
         let positionLock = menu.items.first { $0.action == #selector(toggleAPIAppsPositionLock) }
         positionLock?.isHidden = !isAPIAppsSelected
         positionLock?.state = UserDefaults.standard.bool(forKey: MainScreen.apiAppsPositionLockedKey) ? .on : .off

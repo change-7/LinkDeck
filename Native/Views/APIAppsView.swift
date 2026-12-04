@@ -25,6 +25,7 @@ struct APIAppsView: View {
     let store: LaunchpadStore
     @Binding var selection: MainScreen
     let onOpenSettings: () -> Void
+    var isWidget = false
     @State private var apps: [RegisteredAppAPI] = []
     @State private var statuses: [String: AppAPIMCPBridge.ConnectionStatus] = [:]
     @State private var statusRevisions: [String: Int] = [:]
@@ -34,6 +35,26 @@ struct APIAppsView: View {
     @AppStorage("linkdeck.api-apps-layout") private var layout: Layout = .list
 
     var body: some View {
+        Group {
+            if isWidget {
+                widgetContent
+            } else {
+                appWindowContent
+            }
+        }
+        .task { await refreshApps() }
+        .onReceive(NotificationCenter.default.publisher(for: AppAPIMCPBridge.activityDidChange)) { _ in
+            Task { await refreshStatuses() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RegisteredAppAPI.registrationDidChange)) { _ in
+            apps.removeAll { RegisteredAppAPI.isExcluded(bundleID: $0.bundleID) }
+            lastDiscovery = .distantPast
+        }
+        .onChange(of: store.pages) { lastDiscovery = .distantPast }
+        .onChange(of: store.smartphonePages) { lastDiscovery = .distantPast }
+    }
+
+    private var appWindowContent: some View {
         VStack(spacing: 0) {
             appContent
         }
@@ -60,16 +81,33 @@ struct APIAppsView: View {
         } message: {
             Text(dropError ?? "")
         }
-        .task { await refreshApps() }
-        .onReceive(NotificationCenter.default.publisher(for: AppAPIMCPBridge.activityDidChange)) { _ in
-            Task { await refreshStatuses() }
+    }
+
+    private var widgetContent: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(apps) { app in
+                    let status = statuses[app.id]
+                    let approved = app.approved
+                    HStack(spacing: 8) {
+                        Text(app.manifest.name)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        APIActivityIndicator(status: status ?? .approvalRequired, approved: approved,
+                                             unavailableColor: .orange)
+                    }
+                    .frame(height: 27)
+                    .help(app.manifest.name)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(app.manifest.name)
+                    .accessibilityValue(approved ? status?.rawValue ?? "상태 확인 중" : "연결 허용 필요")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
         }
-        .onReceive(NotificationCenter.default.publisher(for: RegisteredAppAPI.registrationDidChange)) { _ in
-            apps.removeAll { RegisteredAppAPI.isExcluded(bundleID: $0.bundleID) }
-            lastDiscovery = .distantPast
-        }
-        .onChange(of: store.pages) { lastDiscovery = .distantPast }
-        .onChange(of: store.smartphonePages) { lastDiscovery = .distantPast }
+        .scrollIndicators(.hidden)
     }
 
     private var headerControls: some View {
@@ -276,16 +314,17 @@ struct APIAppsView: View {
 private struct APIActivityIndicator: View {
     let status: AppAPIMCPBridge.ConnectionStatus
     let approved: Bool
+    var unavailableColor: Color = .gray
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dimmed = false
 
     private var working: Bool { approved && status == .working }
     private var color: Color {
-        guard approved else { return .gray }
+        guard approved else { return unavailableColor }
         switch status {
         case .working: return .orange
         case .idle, .connected: return Color(red: 39 / 255, green: 207 / 255, blue: 92 / 255)
-        case .approvalRequired, .failed: return .gray
+        case .approvalRequired, .failed: return unavailableColor
         }
     }
 
