@@ -29,6 +29,7 @@ final class ChatGPTTunnelController {
     private(set) var isReady = false
     private(set) var message = "연결 안 됨"
     private(set) var lastAction = ""
+    @ObservationIgnored private(set) var appAPIs = AppAPIMCPBridge()
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var server: LinkDeckMCPServer?
     @ObservationIgnored private var process: Process?
@@ -98,13 +99,18 @@ final class ChatGPTTunnelController {
             LinkDeckDiagnosticLog.shared.finishTunnelOutput()
         }
         let server = LinkDeckMCPServer()
+        let appAPIs = AppAPIMCPBridge()
+        self.appAPIs = appAPIs
+        defer { Task { await appAPIs.stop() } }
         self.server = server
         server.handle = { [weak self] data in
             let catalog = LinkDeckMCPHandler.buttons(macPages: store.pages, phonePages: store.smartphonePages)
-            return LinkDeckMCPHandler.response(to: data, buttons: catalog, codexUsage: codex.usageMCPPayload) { button in
-                let result = try runner.execute(button.action, commandFileID: button.commandFileID)
-                self?.lastAction = button.title + ": " + result
-                return result
+            return await appAPIs.response(to: data, apps: RegisteredAppAPI.discover(buttons: catalog)) {
+                LinkDeckMCPHandler.response(to: data, buttons: catalog, codexUsage: codex.usageMCPPayload) { button in
+                    let result = try runner.execute(button.action, commandFileID: button.commandFileID)
+                    self?.lastAction = button.title + ": " + result
+                    return result
+                }
             }
         }
         server.onFailure = { [weak self] in self?.disconnect() }
