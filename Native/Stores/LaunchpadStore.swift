@@ -16,8 +16,9 @@ final class LaunchpadStore {
     private let sortedSideButtonDefaultsMigrationKey = "chatgpt-micro-launchpad.sorted-side-button-defaults-v4"
     private(set) var customInstructions: CustomInstructions
     private(set) var customInstructionsRevision = UUID()
-    var pages: [LaunchPage]
-    var smartphonePages: [SmartphonePage]
+    @ObservationIgnored private(set) var buttonRevision = UUID()
+    var pages: [LaunchPage] { didSet { buttonRevision = UUID() } }
+    var smartphonePages: [SmartphonePage] { didSet { buttonRevision = UUID() } }
     var motionPresets: [MotionPreset]
     var codexMotionPresetIDs: [String: UUID]
     var codexMotionPresentations: [String: CodexMotionPresentation]

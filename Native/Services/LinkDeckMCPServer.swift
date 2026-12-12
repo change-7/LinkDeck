@@ -45,8 +45,6 @@ struct LinkDeckHTTPRequest {
         guard path == "/mcp" else { return 404 }
         guard method == "POST" else { return 405 }
         guard headers["content-type"]?.lowercased().hasPrefix("application/json") == true else { return 415 }
-        if let version = headers["mcp-protocol-version"],
-           !["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"].contains(version) { return 400 }
         return nil
     }
 }
@@ -179,26 +177,33 @@ final class LinkDeckMCPServer {
                         self.onRequestRejected?("HTTP \(status), MCP \(request.headers["mcp-protocol-version"] ?? "unspecified")")
                         self.respond(connection, id: id, status: status, body: Data())
                     } else if let handle = self.handle {
-                        self.dispatch(request.body, on: connection, id: id, handle: handle)
+                        self.dispatch(request, on: connection, id: id, handle: handle)
                     } else { self.respond(connection, id: id, status: 503, body: Data()) }
                 }
             }
         }
     }
 
-    private func dispatch(_ body: Data, on connection: NWConnection, id: UUID,
+    private func dispatch(_ request: LinkDeckHTTPRequest, on connection: NWConnection, id: UUID,
                           handle: @escaping (Data) async -> (status: Int, body: Data)) {
         handlers[id] = Task { [weak self] in
             guard let self else { return }
             defer { self.handlers.removeValue(forKey: id) }
             guard !Task.isCancelled else { return }
             let started = ContinuousClock.now
+            let body = request.body
             let metadata = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             let method = metadata?["method"] as? String
             let tool = (metadata?["params"] as? [String: Any])?["name"] as? String
             self.log.record("request.started", requestID: id.uuidString, method: method, tool: tool)
-            let response = await LinkDeckRequestContext.$id.withValue(id.uuidString) {
-                await self.forward(body, handle: handle)
+            let transport = LinkDeckMCPTransport(headers: request.headers, request: metadata)
+            let response: LinkDeckMCPTransport.Response
+            if let rejected = transport.rejection {
+                response = rejected
+            } else {
+                response = await LinkDeckRequestContext.$id.withValue(id.uuidString) {
+                    transport.response(await self.forward(body, handle: handle))
+                }
             }
             let elapsed = started.duration(to: .now).components
             self.log.record("request.completed", requestID: id.uuidString, method: method, tool: tool,

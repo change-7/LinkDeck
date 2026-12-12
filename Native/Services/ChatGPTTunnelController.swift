@@ -228,21 +228,45 @@ final class ChatGPTTunnelController {
         let pipeline = SubtitlePipelineRuntime.shared
         let whisper = pipeline.whisper
         self.server = server
+        let cache = AppAPICatalogCache()
+        @MainActor func catalog(for tool: String?) -> AppAPICatalog {
+            let start = ContinuousClock.now
+            defer { LinkDeckDiagnosticLog.shared.recordTiming("timing.app.discovery", since: start) }
+            return cache.resolve(tool: tool, pagesRevision: store.buttonRevision) {
+                RegisteredAppAPI.discover(buttons: LinkDeckMCPHandler.buttons(macPages: store.pages, phonePages: store.smartphonePages))
+            }
+        }
+        // Previously the first forwarded RPC also resumed unfinished subtitle jobs.
+        var needsResume = pipeline.manager?.batches.contains { $0.jobs.contains { !$0.state.terminal } } == true
         server.handle = { [weak self] data in
-            if let memo = await LinkDeckMemoMCP.response(to: data) { return memo }
-            let discoveryStart = ContinuousClock.now
-            let catalog = LinkDeckMCPHandler.buttons(macPages: store.pages, phonePages: store.smartphonePages)
-            let apps = RegisteredAppAPI.discover(buttons: catalog)
-            LinkDeckDiagnosticLog.shared.recordTiming("timing.app.discovery", since: discoveryStart)
-            return await pipeline.response(to: data, apps: apps) {
-                await StableWhisperMCPBridge.response(to: data, client: whisper, executable: StableWhisperMCPBridge.executable()) {
-                    LinkDeckMCPHandler.response(to: data, buttons: catalog, customInstructions: store.customInstructions, folderSyncStore: folderSyncStore, codexUsage: codex.usageMCPPayload) { button in
-                        try Task.checkCancellation()
-                        let result = try runner.execute(button.action, commandFileID: button.commandFileID)
-                        self?.lastAction = button.title + ": " + result
-                        return result
-                    }
+            let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let method = request?["method"] as? String
+            let name = (request?["params"] as? [String: Any])?["name"] as? String ?? ""
+            @MainActor func local() -> (status: Int, body: Data) {
+                let buttons = ["linkdeck_list_buttons", "linkdeck_press_button", "linkdeck_quit_app"].contains(name)
+                    ? LinkDeckMCPHandler.buttons(macPages: store.pages, phonePages: store.smartphonePages) : []
+                return LinkDeckMCPHandler.response(to: data, buttons: buttons, customInstructions: store.customInstructions, folderSyncStore: folderSyncStore, codexUsage: codex.usageMCPPayload) { button in
+                    try Task.checkCancellation()
+                    let result = try runner.execute(button.action, commandFileID: button.commandFileID)
+                    self?.lastAction = button.title + ": " + result
+                    return result
                 }
+            }
+            if name.hasPrefix("memo_"), let memo = await LinkDeckMemoMCP.response(to: data) { return memo }
+            let appTool = name.hasPrefix("linkdeck_app_") && name != "linkdeck_app_api_status"
+            let needsPipeline = appTool || name == "linkdeck_app_api_status" || name.hasPrefix(StableWhisperMCPBridge.prefix)
+                || SubtitlePipelineMCPBridge.names.contains { "linkdeck_" + $0 == name }
+            guard method == "tools/list" || (method == "tools/call" && needsPipeline) else {
+                if needsResume {
+                    needsResume = false
+                    pipeline.prepare(catalog(for: nil))
+                }
+                return local()
+            }
+            needsResume = false
+            let snapshot = catalog(for: method == "tools/call" && appTool ? name : nil)
+            return await pipeline.response(to: data, catalog: snapshot) {
+                await StableWhisperMCPBridge.response(to: data, client: whisper, executable: StableWhisperMCPBridge.executable(), fallback: local)
             }
         }
         server.onFailure = { [weak self, weak server] in

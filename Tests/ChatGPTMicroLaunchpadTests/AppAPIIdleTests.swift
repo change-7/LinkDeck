@@ -179,6 +179,26 @@ final class AppAPIIdleTests: XCTestCase {
         return try XCTUnwrap(content.first?["text"] as? String)
     }
 
+    func testOnlyRepeatedCallsExtendIdleLifetime() async throws {
+        let client = StableWhisperMCPClient(idleTimeout: .milliseconds(250),
+            repeatedCallIdleTimeout: .milliseconds(900), activityStateTools: ["chatgpt_state"])
+        _ = try await call(client, "pid")
+        _ = try await call(client, "chatgpt_state")
+        try await Task.sleep(for: .milliseconds(500))
+        let idle = await client.isRunning()
+        XCTAssertFalse(idle)
+        let first = try await call(client, "pid")
+        let second = try await call(client, "pid")
+        XCTAssertEqual(first, second)
+        try await Task.sleep(for: .milliseconds(500))
+        let warm = await client.isRunning()
+        XCTAssertTrue(warm)
+        try await Task.sleep(for: .milliseconds(650))
+        let expired = await client.isRunning()
+        XCTAssertFalse(expired)
+        await client.stop()
+    }
+
     func testIdleServerExitsAndNextCallStartsNewServer() async throws {
         let client = StableWhisperMCPClient(idleTimeout: .milliseconds(200))
         let first = try await call(client, "pid")

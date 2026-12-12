@@ -44,15 +44,9 @@ final class SubtitlePipelineRuntime {
         return app
     }
 
-    private func isPrivateShareStackTool(_ name: String, apps: [RegisteredAppAPI]) -> Bool {
-        apps.contains { app in
-            ["share_stack", "sharestack"].contains(app.manifest.id) &&
-            ["prepare_media_job", "register_processed_media"].contains { app.manifest.prefix + $0 == name }
-        }
-    }
-
-    private func appResponse(to data: Data, apps: [RegisteredAppAPI], fallback: () async -> (status: Int, body: Data)) async -> (status: Int, body: Data) {
-        let response = await appAPIs.response(to: data, apps: apps, fallback: fallback)
+    private func appResponse(to data: Data, catalog: AppAPICatalog, fallback: () async -> (status: Int, body: Data)) async -> (status: Int, body: Data) {
+        let apps = catalog.apps
+        let response = await appAPIs.response(to: data, catalog: catalog, fallback: fallback)
         let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard request?["method"] as? String == "tools/list",
               var object = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
@@ -130,25 +124,38 @@ final class SubtitlePipelineRuntime {
         return step == .transcription ? whisperBusy : rendererBusy
     }
 
-    func response(to data: Data, apps: [RegisteredAppAPI], fallback: () async -> (status: Int, body: Data)) async -> (status: Int, body: Data) {
-        self.apps = apps
+    func prepare(_ catalog: AppAPICatalog) {
+        apps = catalog.apps
         manager?.resume()
+    }
+
+    func response(to data: Data, catalog: AppAPICatalog, fallback: () async -> (status: Int, body: Data)) async -> (status: Int, body: Data) {
+        prepare(catalog)
         let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         let params = request?["params"] as? [String: Any] ?? [:]
         let name = params["name"] as? String ?? ""
-        if request?["method"] as? String == "tools/call", isPrivateShareStackTool(name, apps: apps) {
+        let target = catalog.target(name)
+        let tool = target.map { String(name.dropFirst($0.manifest.prefix.count)) } ?? ""
+        if request?["method"] as? String == "tools/call", let target,
+           ["share_stack", "sharestack"].contains(target.manifest.id),
+           ["prepare_media_job", "register_processed_media"].contains(tool) {
             return failure(data, "ShareStack media resolution and publishing are available only through the LinkDeck subtitle pipeline")
         }
         guard let manager else {
             if SubtitlePipelineMCPBridge.names.map({ "linkdeck_" + $0 }).contains(name) || name.hasSuffix("start_transcription") || name.hasSuffix("burn_subtitles") || name.hasSuffix("start_download") {
                 return failure(data, initializationError ?? "Pipeline unavailable")
             }
-            return await appResponse(to: data, apps: apps, fallback: fallback)
+            return await appResponse(to: data, catalog: catalog, fallback: fallback)
         }
         var legacyStep: SubtitlePipelineStep?
         if request?["method"] as? String == "tools/call" {
-            if name == "linkdeck_whisper_start_transcription" || apps.contains(where: { name == $0.manifest.prefix + "start_transcription" && $0.bundleID == "com.pdg.stablewhisper" }) { legacyStep = .transcription }
-            if apps.contains(where: { $0.manifest.id == "video_toolkit" && ["burn_subtitles", "start_download"].contains(String(name.dropFirst($0.manifest.prefix.count))) && name.hasPrefix($0.manifest.prefix) }) { legacyStep = .render }
+            if name == "linkdeck_whisper_start_transcription" ||
+                (target?.bundleID == "com.pdg.stablewhisper" && tool == "start_transcription") {
+                legacyStep = .transcription
+            }
+            if target?.manifest.id == "video_toolkit", ["burn_subtitles", "start_download"].contains(tool) {
+                legacyStep = .render
+            }
         }
         var legacyToken: String?
         if let legacyStep {
@@ -162,11 +169,15 @@ final class SubtitlePipelineRuntime {
             }
         }
         defer { if let legacyToken { manager.releaseLegacy(legacyToken) } }
+        // Direct app calls still honor private tools and legacy job slots above.
+        if request?["method"] as? String == "tools/call", name.hasPrefix("linkdeck_app_") {
+            return await appAPIs.response(to: data, catalog: catalog, fallback: fallback)
+        }
         let bridge = SubtitlePipelineMCPBridge(manager: manager, bindings: { try self.bindings() },
             shareStackBindings: { try self.shareStackBindings() },
             resolveShareStack: { tool, arguments in try await self.shareStackCall(tool, arguments: arguments) })
         return await bridge.response(to: data) {
-            await self.appResponse(to: data, apps: apps, fallback: fallback)
+            await self.appResponse(to: data, catalog: catalog, fallback: fallback)
         }
     }
 

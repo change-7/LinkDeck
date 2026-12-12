@@ -20,6 +20,10 @@ for line in sys.stdin:
                   "serverInfo": {"name": "LinkDeck test fixture", "version": "1"}}
     elif method == "tools/list":
         second_page = "cursor" in request.get("params", {})
+        if not second_page and "--list-trace" in sys.argv:
+            with open(sys.argv[sys.argv.index("--list-trace") + 1], "a") as trace:
+                trace.write("list\n")
+            time.sleep(0.15)
         names = ["echo"] if second_page else ["hidden"]
         result = {"tools": [{"name": name, "description": "Test echo",
                              "inputSchema": {"type": "object"}} for name in names]}

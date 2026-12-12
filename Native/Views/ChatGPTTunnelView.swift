@@ -223,7 +223,7 @@ struct ChatGPTTunnelView: View {
                 Text("등록된 앱 API").font(.headline)
                 Text("앱에 포함된 linkdeck.json을 자동으로 확인합니다. 현재 MCP 표준 입출력 연결을 지원합니다.")
                     .font(.callout)
-                Text("앱 API는 5분 미사용 시 종료하고 다음 요청 때 다시 연결합니다. 챗뷰는 작업과 결과 회수 후 10분 미사용 시 숨겨진 자동화 앱까지 종료합니다. 수동 사용과 진행 중인 작업은 유지합니다.")
+                Text("앱 API는 기본 5분, 챗뷰 플러스는 반복 사용 시 10분 동안 연결을 유지합니다. 챗뷰는 작업과 결과 회수 후 10분 미사용 시 숨겨진 자동화 앱까지 종료합니다. 수동 사용과 진행 중인 작업은 유지합니다.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("등록 앱 다시 확인") { refreshAppAPIs() }
                 Divider()
@@ -245,6 +245,7 @@ struct ChatGPTTunnelView: View {
                             Text("연결 허용됨").foregroundStyle(.green)
                             Button("허용 해제") {
                                 UserDefaults.standard.removeObject(forKey: "linkdeck.app-api." + api.bundleID)
+                                RegisteredAppAPI.registrationChanged()
                                 refreshAppAPIs()
                             }
                         } else {

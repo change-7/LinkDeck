@@ -21,8 +21,9 @@ struct APIAppsView: View {
             }
         }
         .task { await refreshApps() }
-        .onReceive(NotificationCenter.default.publisher(for: AppAPIMCPBridge.activityDidChange)) { _ in
-            Task { await refreshStatuses() }
+        .onReceive(NotificationCenter.default.publisher(for: AppAPIMCPBridge.activityDidChange)) { notification in
+            let bundleID = notification.object as? String
+            Task { await refreshStatuses(only: bundleID) }
         }
         .onReceive(NotificationCenter.default.publisher(for: RegisteredAppAPI.registrationDidChange)) { _ in
             apps.removeAll { RegisteredAppAPI.isExcluded(bundleID: $0.bundleID) }
@@ -171,8 +172,8 @@ struct APIAppsView: View {
             }
     }
 
-    private func refreshStatuses() async {
-        for app in apps {
+    private func refreshStatuses(only bundleID: String? = nil) async {
+        for app in apps where bundleID == nil || app.bundleID == bundleID {
             let revision = statusRevisions[app.id, default: 0] + 1
             statusRevisions[app.id] = revision
             Task {

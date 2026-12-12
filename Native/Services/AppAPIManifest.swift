@@ -74,6 +74,22 @@ struct AppAPIManifest: Codable, Equatable {
 @MainActor
 struct RegisteredAppAPI: Identifiable, Equatable {
     static let registrationDidChange = Notification.Name("LinkDeck.APIRegistrationDidChange")
+    private(set) static var revision = UUID()
+
+    static func registrationChanged() {
+        revision = UUID()
+        NotificationCenter.default.post(name: registrationDidChange, object: nil)
+    }
+
+    func isCurrentRegistration(preferences: UserDefaults = .standard) -> Bool {
+        guard approved, !Self.isExcluded(bundleID: bundleID, preferences: preferences) else { return false }
+        let path = (preferences.dictionary(forKey: "linkdeck.api-app-paths") as? [String: String])?[bundleID]
+        let url = path.map { URL(fileURLWithPath: $0) } ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        guard let url, url.path == appURL.path, let current = try? Self.load(appURL: url) else { return false }
+        return current.bundleID == bundleID && current.approvalKey == approvalKey &&
+            current.executable.path == executable.path
+    }
+
     private static let excludedAppsKey = "linkdeck.excluded-api-apps"
     let bundleID: String
     let appURL: URL
@@ -112,7 +128,7 @@ struct RegisteredAppAPI: Identifiable, Equatable {
         var excluded = Set(preferences.stringArray(forKey: excludedAppsKey) ?? [])
         excluded.remove(app.bundleID)
         preferences.set(excluded.sorted(), forKey: excludedAppsKey)
-        NotificationCenter.default.post(name: registrationDidChange, object: nil)
+        registrationChanged()
         return app
     }
 
@@ -139,7 +155,7 @@ struct RegisteredAppAPI: Identifiable, Equatable {
         var excluded = Set(preferences.stringArray(forKey: Self.excludedAppsKey) ?? [])
         excluded.insert(bundleID)
         preferences.set(excluded.sorted(), forKey: Self.excludedAppsKey)
-        NotificationCenter.default.post(name: Self.registrationDidChange, object: nil)
+        Self.registrationChanged()
     }
 
     func approve() {
@@ -150,6 +166,7 @@ struct RegisteredAppAPI: Identifiable, Equatable {
         alert.addButton(withTitle: "취소")
         if alert.runModal() == .alertFirstButtonReturn {
             UserDefaults.standard.set(approvalKey, forKey: "linkdeck.app-api." + bundleID)
+            Self.registrationChanged()
         }
     }
 }
@@ -163,6 +180,9 @@ final class AppAPIMCPBridge {
         case working = "작업 중"
         case failed = "오류"
     }
+    private weak var lastCatalog: AppAPICatalog?
+    private typealias Listings = [Result<Data, Error>]
+    private var listing: (keys: [String], id: UUID, task: Task<Listings, Never>)?
     private var clients: [String: StableWhisperMCPClient] = [:]
     private var failures: [String: String] = [:]
     static let activityDidChange = Notification.Name("LinkDeckAppAPIActivityDidChange")
@@ -192,7 +212,9 @@ final class AppAPIMCPBridge {
         if let saved = clients[app.approvalKey] { return saved }
         let chatView = app.manifest.id == "chat_view"
         let stateTools = app.manifest.id == "chat_view_plus" ? ["chatgpt_state", "gemini_state"].filter(app.manifest.tools.contains) : []
-        let created = StableWhisperMCPClient(idleTimeout: .seconds(chatView ? 600 : 300), chatView: chatView, activityStateTools: stateTools)
+        let created = StableWhisperMCPClient(idleTimeout: .seconds(chatView ? 600 : 300),
+            repeatedCallIdleTimeout: app.manifest.id == "chat_view_plus" ? .seconds(600) : nil,
+            chatView: chatView, activityStateTools: stateTools)
         clients[app.approvalKey] = created
         return created
     }
@@ -201,16 +223,16 @@ final class AppAPIMCPBridge {
         guard app.approved, app.manifest.tools.contains(tool) else { throw AppAPIManifest.invalid("승인된 앱 API가 필요합니다.") }
         activeCalls[app.approvalKey, default: 0] += 1
         activityUntil[app.approvalKey] = Date().addingTimeInterval(1.2)
-        NotificationCenter.default.post(name: Self.activityDidChange, object: nil)
+        NotificationCenter.default.post(name: Self.activityDidChange, object: app.bundleID)
         defer {
             activeCalls[app.approvalKey, default: 0] -= 1
             if activeCalls[app.approvalKey] == 0 { activeCalls.removeValue(forKey: app.approvalKey) }
-            NotificationCenter.default.post(name: Self.activityDidChange, object: nil)
+            NotificationCenter.default.post(name: Self.activityDidChange, object: app.bundleID)
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(1200))
                 guard let self, !self.isCalling(app.approvalKey) else { return }
                 self.activityUntil.removeValue(forKey: app.approvalKey)
-                NotificationCenter.default.post(name: Self.activityDidChange, object: nil)
+                NotificationCenter.default.post(name: Self.activityDidChange, object: app.bundleID)
             }
         }
         let connection = client(app)
@@ -221,11 +243,23 @@ final class AppAPIMCPBridge {
     }
 
     func stop() async {
+        listing?.task.cancel()
+        listing = nil
         for client in clients.values { await client.stop() }
         clients.removeAll()
     }
 
-    private func fetchToolDefinitions(for apps: [RegisteredAppAPI]) async -> [Result<Data, Error>] {
+    private func fetchToolDefinitions(for apps: [RegisteredAppAPI]) async -> Listings {
+        let keys = apps.map(\.approvalKey)
+        if let listing, listing.keys == keys { return await listing.task.value }
+        let id = UUID()
+        let task = Task { await self.loadDefinitions(for: apps) }
+        listing = (keys, id, task)
+        defer { if listing?.id == id { listing = nil } }
+        return await task.value
+    }
+
+    private func loadDefinitions(for apps: [RegisteredAppAPI]) async -> Listings {
         let sources = apps.map { (client($0), $0.executable, $0.manifest.arguments) }
         let fetch: @Sendable (Int) async -> (Int, Result<Data, Error>) = { index in
             let (connection, executable, arguments) = sources[index]
@@ -248,11 +282,19 @@ final class AppAPIMCPBridge {
     }
 
     func response(to data: Data, apps: [RegisteredAppAPI], fallback: () async -> (status: Int, body: Data)) async -> (status: Int, body: Data) {
+        await response(to: data, catalog: AppAPICatalog(apps), fallback: fallback)
+    }
+
+    func response(to data: Data, catalog: AppAPICatalog, fallback: () async -> (status: Int, body: Data)) async -> (status: Int, body: Data) {
         guard let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = request["id"], let method = request["method"] as? String else { return await fallback() }
-        let approved = apps.filter(\.approved)
-        let keys = Set(approved.map(\.approvalKey))
-        for key in Array(clients.keys) where !keys.contains(key) { await clients.removeValue(forKey: key)?.stop() }
+        let apps = catalog.apps
+        let approved = catalog.approved
+        if lastCatalog !== catalog {
+            lastCatalog = catalog
+            let retired = clients.keys.filter { !catalog.keys.contains($0) }.compactMap { clients.removeValue(forKey: $0) }
+            for client in retired { await client.stop() }
+        }
         let params = request["params"] as? [String: Any] ?? [:]
         let name = params["name"] as? String ?? ""
         guard method == "tools/list" || (method == "tools/call" && name.hasPrefix("linkdeck_app_")) else { return await fallback() }
@@ -268,6 +310,7 @@ final class AppAPIMCPBridge {
                 return encoded(["jsonrpc": "2.0", "id": id, "result": ["content": [["type": "text", "text": text]]]])
             }
             if method == "tools/list" {
+                let registration = RegisteredAppAPI.revision
                 var local = try JSONSerialization.jsonObject(with: await fallback().body) as? [String: Any] ?? [:]
                 var result = local["result"] as? [String: Any] ?? [:]
                 var tools = result["tools"] as? [[String: Any]] ?? []
@@ -280,8 +323,9 @@ final class AppAPIMCPBridge {
                     }
                     return true
                 }
+                guard registration == RegisteredAppAPI.revision else { return encoded(local) }
                 let listings = await fetchToolDefinitions(for: unique)
-                for (app, listing) in zip(unique, listings) where app.approved {
+                for (app, listing) in zip(unique, listings) where app.approved && registration == RegisteredAppAPI.revision {
                     do {
                         let data = try listing.get()
                         let definitions = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
@@ -298,7 +342,7 @@ final class AppAPIMCPBridge {
                         guard Set(appTools.compactMap { $0["name"] as? String }) == Set(app.manifest.tools.map { app.manifest.prefix + $0 }) else {
                             throw AppAPIManifest.invalid("JSON에 선언된 도구와 실제 MCP 도구 목록이 일치하지 않습니다.")
                         }
-                        tools.append(contentsOf: appTools)
+                        tools.append(contentsOf: appTools.filter { catalog.target($0["name"] as? String ?? "") != nil })
                         failures.removeValue(forKey: app.bundleID)
                     } catch { failures[app.bundleID] = error.localizedDescription }
                 }
@@ -306,8 +350,7 @@ final class AppAPIMCPBridge {
                 local["result"] = result
                 return encoded(local)
             }
-            let matches = approved.filter { name.hasPrefix($0.manifest.prefix) }
-            guard matches.count == 1, let app = matches.first,
+            guard let app = catalog.target(name),
                   app.manifest.tools.contains(String(name.dropFirst(app.manifest.prefix.count))),
                   params["arguments"] == nil || params["arguments"] is [String: Any] else {
                 throw AppAPIManifest.invalid("승인된 앱 도구와 올바른 인수를 사용하세요.")

@@ -35,6 +35,9 @@ actor StableWhisperMCPClient {
     private var toolsCanChange = true
     private let jobsDirectory: URL
     private let idleTimeout: Duration
+    private let repeatedCallIdleTimeout: Duration?
+    private var lastToolCall: ContinuousClock.Instant?
+    private var extendIdle = false
     private var idleTask: Task<Void, Never>?
     private var pendingJobs: [String: (tool: String, idArgument: String)] = [:]
     private var unknownJob = false
@@ -47,10 +50,11 @@ actor StableWhisperMCPClient {
     private let terminateChatView: @Sendable () async -> Bool
     private let launchChatView: @Sendable (URL) async throws -> Void
 
-    init(jobsDirectory: URL = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Stable Whisper/linkdeck-mcp-jobs"), idleTimeout: Duration = .seconds(300), chatView: Bool = false, activityStateTools: [String] = [], terminateChatView: @escaping @Sendable () async -> Bool = StableWhisperMCPClient.quitChatView, launchChatView: @escaping @Sendable (URL) async throws -> Void = StableWhisperMCPClient.launchChatView, diagnosticLog: LinkDeckDiagnosticLog = .shared) {
+    init(jobsDirectory: URL = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Stable Whisper/linkdeck-mcp-jobs"), idleTimeout: Duration = .seconds(300), repeatedCallIdleTimeout: Duration? = nil, chatView: Bool = false, activityStateTools: [String] = [], terminateChatView: @escaping @Sendable () async -> Bool = StableWhisperMCPClient.quitChatView, launchChatView: @escaping @Sendable (URL) async throws -> Void = StableWhisperMCPClient.launchChatView, diagnosticLog: LinkDeckDiagnosticLog = .shared) {
         self.diagnosticLog = diagnosticLog
         self.jobsDirectory = jobsDirectory
         self.idleTimeout = idleTimeout
+        self.repeatedCallIdleTimeout = repeatedCallIdleTimeout
         self.chatView = chatView
         self.activityStateTools = activityStateTools
         self.terminateChatView = terminateChatView
@@ -63,6 +67,8 @@ actor StableWhisperMCPClient {
     }
 
     private func stopProcess() {
+        lastToolCall = nil
+        extendIdle = false
         catalogSourceAtLaunch = nil
         toolsCanChange = true
         idleTask?.cancel()
@@ -196,6 +202,12 @@ actor StableWhisperMCPClient {
             let reply = try exchange(request)
             if request["method"] as? String == "tools/call",
                let params = request["params"] as? [String: Any], let name = params["name"] as? String {
+                // Internal status probes use exchange() directly and never extend the idle window.
+                if repeatedCallIdleTimeout != nil, !activityStateTools.contains(name) {
+                    let now = ContinuousClock.now
+                    extendIdle = lastToolCall.map { $0.duration(to: now) <= idleTimeout } ?? false
+                    lastToolCall = now
+                }
                 observeJob(reply, tool: name)
                 if chatView { observeChatView(reply, tool: name, arguments: params["arguments"] as? [String: Any] ?? [:]) }
             }
@@ -207,8 +219,9 @@ actor StableWhisperMCPClient {
 
     private func scheduleIdleStop() {
         guard process?.isRunning == true else { return }
-        idleTask = Task { [weak self, idleTimeout] in
-            do { try await Task.sleep(for: idleTimeout) } catch { return }
+        let timeout = extendIdle ? (repeatedCallIdleTimeout ?? idleTimeout) : idleTimeout
+        idleTask = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
             guard !Task.isCancelled else { return }
             await self?.stopIfIdle()
         }

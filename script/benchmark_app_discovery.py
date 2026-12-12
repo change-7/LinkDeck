@@ -37,23 +37,27 @@ struct Benchmark {
                 _ = try RegisteredAppAPI.load(appURL: root.appendingPathComponent("Sample0.app"))
                 fatalError("Loaded \(apps.count) of \(n) fixtures")
             }
-            let table = Dictionary(uniqueKeysWithValues: apps.flatMap { app in
-                app.manifest.tools.map { (app.manifest.prefix + $0, app) }
-            })
+            UserDefaults.standard.register(defaults: Dictionary(uniqueKeysWithValues: apps.map {
+                ("linkdeck.app-api." + $0.bundleID, $0.approvalKey)
+            }))
+            let cache = AppAPICatalogCache(lifetime: .seconds(600)) {
+                $0.isCurrentRegistration(preferences: prefs)
+            }
+            let revision = UUID()
+            let initial = cache.resolve(tool: nil, pagesRevision: revision) { apps }
             var full = [Double](), indexed = [Double]()
             for i in 0..<(count + 5) {
                 let begin = DispatchTime.now().uptimeNanoseconds
                 let all = RegisteredAppAPI.discover(buttons: [], preferences: prefs)
                 let hit = all.filter { target.hasPrefix($0.manifest.prefix) }
                 let mid = DispatchTime.now().uptimeNanoseconds
-                let expected = table[target]!
-                let verified = try RegisteredAppAPI.load(appURL: expected.appURL)
-                let valid = verified?.bundleID == expected.bundleID
-                    && verified?.approvalKey == expected.approvalKey
-                    && verified?.executable.path == expected.executable.path
-                    && !RegisteredAppAPI.isExcluded(bundleID: expected.bundleID, preferences: prefs)
+                let snapshot = cache.resolve(tool: target, pagesRevision: revision) {
+                    fatalError("Unexpected full scan during a cached call")
+                }
+                let expected = snapshot.target(target)!
                 let end = DispatchTime.now().uptimeNanoseconds
-                precondition(all.count == n && hit.count == 1 && hit.first?.approvalKey == expected.approvalKey && valid)
+                precondition(snapshot === initial && all.count == n && hit.count == 1
+                             && hit.first?.approvalKey == expected.approvalKey)
                 if i >= 5 {
                     full.append(Double(mid - begin) / 1e6)
                     indexed.append(Double(end - mid) / 1e6)
@@ -97,8 +101,9 @@ def main():
             fixture(work, i)
         swift = work / "Benchmark.swift"
         binary = work / "benchmark"
-        swift.write_text(loader + SWIFT)
-        subprocess.run(["swiftc", "-O", "-parse-as-library", "-module-cache-path",
+        catalog = (ROOT / "Native/Services/AppAPICatalog.swift").read_text()
+        swift.write_text(loader + catalog + SWIFT)
+        subprocess.run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", "-module-cache-path",
                         str(work / "modules"), str(swift), "-o", str(binary)], check=True)
         subprocess.run([str(binary), str(work), *map(str, SIZES)], check=True)
 

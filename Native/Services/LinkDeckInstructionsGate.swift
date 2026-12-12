@@ -50,7 +50,7 @@ final class LinkDeckInstructionsGate {
             }
         }
         let response = await forward(forwarded)
-        let addGuidance = method == "initialize" && instructions.isEnabled && currentRevision == revision
+        let addGuidance = (method == "initialize" || method == "server/discover") && instructions.isEnabled && currentRevision == revision
         let addReceipts = method == "tools/call" && instructions.isEnabled && readers.contains(name) && currentRevision == revision
             && (params["arguments"] == nil || (params["arguments"] as? [String: Any])?.isEmpty == true)
         guard addGuidance || method == "tools/list" || addReceipts,
@@ -67,12 +67,11 @@ final class LinkDeckInstructionsGate {
                 var schema = tool["inputSchema"] as? [String: Any] ?? ["type": "object"]
                 var properties = schema["properties"] as? [String: Any] ?? [:]
                 let guidance = supportsRevisionReceipt(toolName)
-                    ? "If custom instructions are enabled, pass instructions_revision_receipt from the current conversation as instructions_receipt. Read linkdeck_get_custom_instructions or linkdeck_list_buttons once to get it."
-                    : "If custom instructions are enabled, first read linkdeck_get_custom_instructions or linkdeck_list_buttons and pass the returned single-use instructions_receipt."
+                    ? "If enabled, reuse instructions_revision_receipt from linkdeck_get_custom_instructions in this conversation."
+                    : "If enabled, get a fresh single-use receipt from linkdeck_get_custom_instructions."
                 properties["instructions_receipt"] = ["type": "string", "description": guidance]
                 schema["properties"] = properties
                 tool["inputSchema"] = schema
-                tool["description"] = guidance + " " + (tool["description"] as? String ?? "")
                 return tool
             }
         } else if addReceipts,
