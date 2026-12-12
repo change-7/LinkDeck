@@ -11,7 +11,7 @@ struct APIAppsWidget: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 20)
-        APIAppsView(store: store, selection: .constant(.apiApps), onOpenSettings: {}, isWidget: true)
+        APIAppsView(store: store, isWidget: true)
             .frame(width: Self.size.width, height: Self.size.height)
             .background {
                 APIAppsBackdrop(material: .hudWindow)
@@ -43,6 +43,8 @@ struct APIAppsWidget: View {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isMovable = true
+        panel.collectionBehavior = [.stationary, .canJoinAllSpaces]
+        panel.level = .normal
         panel.hidesOnDeactivate = false
         panel.isExcludedFromWindowsMenu = true
         let frameName = "LinkDeck API Apps Widget"

@@ -32,12 +32,14 @@ final class CodexAppServerClient {
     private let phoneMicrophone = PhoneMicrophoneOutput()
     @ObservationIgnored var onPhoneMicrophoneActivityChanged: ((Bool) -> Void)?
     private var process: Process?
+    private var connectionID: UUID?
     private var input: FileHandle?
     private var output: Pipe?
     private var errorOutput: Pipe?
     private var nextRequestID = 1
     private var pendingOutput = Data()
     private var pendingRequests: [Int: PendingRequest] = [:]
+    private var requestTimeouts: [Int: Task<Void, Never>] = [:]
     private var activeThreadID: String?
     private var isUsingShellFallback = false
     private var desktopActivity: CodexActivity?
@@ -54,6 +56,7 @@ final class CodexAppServerClient {
     private var reconnectTask: Task<Void, Never>?
     private var automaticReconnectCount = 0
     private var lastUsageRefreshAt: Date?
+    private var lastUsageResponseAt: Date?
     private var remoteSmartphonePagesProvider: () -> [SmartphonePage] = SmartphoneDefaults.persistedPages
     @ObservationIgnored private var remoteSmartphonePagesDidChangeHandler: (([SmartphonePage]) -> Void)?
     private var remoteCodexPhoneThemeProvider: () -> CodexPhoneTheme = { .classic }
@@ -61,6 +64,16 @@ final class CodexAppServerClient {
     private var remoteApprovalSoundProvider: () -> CodexRemoteApprovalSound = { .builtIn }
     private var localCompletionSoundHandler: () -> Void = {}
     private var localApprovalSoundHandler: () -> Void = {}
+    private let configuredLaunch: (executableURL: URL, arguments: [String])?
+    private let requestTimeout: Duration
+
+    init(
+        launch: (executableURL: URL, arguments: [String])? = nil,
+        requestTimeout: Duration = .seconds(15)
+    ) {
+        configuredLaunch = launch
+        self.requestTimeout = requestTimeout
+    }
 
     private struct PendingRemoteApproval {
         let requestID: Int
@@ -184,25 +197,29 @@ final class CodexAppServerClient {
 
     private func startDesktopApprovalMonitorLoop() {
         guard desktopApprovalMonitorTask == nil else { return }
+        let monitor = CodexDesktopApprovalIPC.Monitor()
+        let approvalCards = CodexDesktopApprovalCardMonitor()
         desktopApprovalMonitorTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                let result: (approvals: [CodexDesktopPendingApproval]?, error: String?) = await Task.detached(priority: .utility) {
-                    do {
-                        return (approvals: Optional(try CodexDesktopApprovalIPC.pendingApprovals()), error: nil)
-                    } catch {
-                        return (approvals: nil, error: Optional(error.localizedDescription))
+                let approvals: [CodexDesktopPendingApproval]
+                do {
+                    approvals = try await monitor.pendingApprovals()
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    let message = error.localizedDescription
+                    if self.desktopApprovalMonitorLastError != message {
+                        NSLog("LinkDeck Codex approval monitor failed: %@", message)
+                        self.desktopApprovalMonitorLastError = message
                     }
-                }.value
-                guard !Task.isCancelled, let self else { return }
-                guard let approvals = result.approvals else {
-                    let error = result.error ?? "unknown error"
-                    if self.desktopApprovalMonitorLastError != error {
-                        NSLog("LinkDeck Codex approval monitor failed: %@", error)
-                        self.desktopApprovalMonitorLastError = error
+                    let active = self.remoteActiveSessionCount > 0 || self.desktopActivity == .running
+                        || self.desktopActivity == .waitingForApproval
+                    if await approvalCards.hasNewCard(activelyWorking: active), !Task.isCancelled {
+                        self.localApprovalSoundHandler()
                     }
                     try? await Task.sleep(for: .seconds(self.desktopApprovalPollingInterval))
                     continue
                 }
+                guard !Task.isCancelled, let self else { return }
                 self.desktopApprovalMonitorLastError = nil
                 if self.desktopPendingApprovals != approvals {
                     let newRequestArrived = approvals.contains { next in
@@ -247,6 +264,8 @@ final class CodexAppServerClient {
 
     func connect() {
         guard process == nil else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
 
         activity = .connecting
         message = "Codex App Server를 시작하는 중…"
@@ -255,8 +274,10 @@ final class CodexAppServerClient {
         let inputPipe = Pipe()
         let outputPipe = Pipe()
         let errorPipe = Pipe()
+        let connectionID = UUID()
+        self.connectionID = connectionID
 
-        let command = Self.launchCommand { FileManager.default.isExecutableFile(atPath: $0) }
+        let command = configuredLaunch ?? Self.launchCommand { FileManager.default.isExecutableFile(atPath: $0) }
         isUsingShellFallback = command.executableURL.path == "/bin/zsh"
         launchedProcess.executableURL = command.executableURL
         launchedProcess.arguments = command.arguments
@@ -265,7 +286,8 @@ final class CodexAppServerClient {
         launchedProcess.standardError = errorPipe
         launchedProcess.terminationHandler = { [weak self] process in
             Task { @MainActor in
-                self?.handleTermination(
+                guard let self, self.connectionID == connectionID else { return }
+                self.handleTermination(
                     status: process.terminationStatus,
                     reason: process.terminationReason
                 )
@@ -276,14 +298,16 @@ final class CodexAppServerClient {
             let data = handle.availableData
             guard !data.isEmpty else { return }
             Task { @MainActor in
-                self?.consumeProtocolData(data)
+                guard let self, self.connectionID == connectionID else { return }
+                self.consumeProtocolData(data)
             }
         }
         errorPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
             Task { @MainActor in
-                self?.consumeDiagnostic(text)
+                guard let self, self.connectionID == connectionID else { return }
+                self.consumeDiagnostic(text)
             }
         }
 
@@ -309,10 +333,11 @@ final class CodexAppServerClient {
     }
 
     func disconnect() {
+        let wasConnecting = reconnectTask != nil
         reconnectTask?.cancel()
         reconnectTask = nil
         automaticReconnectCount = 0
-        guard process != nil else { return }
+        guard process != nil || wasConnecting else { return }
         message = "Codex 연결을 종료했습니다."
         cleanUpProcess()
         isConnected = false
@@ -320,6 +345,38 @@ final class CodexAppServerClient {
         weeklyUsage = nil
         fiveHourUsage = nil
         resetCredits = nil
+        lastUsageResponseAt = nil
+    }
+
+    func usageMCPPayload() -> [String: Any] {
+        Self.usageMCPPayload(connected: isConnected, fiveHour: fiveHourUsage, weekly: weeklyUsage,
+                             credits: resetCredits, lastResponseAt: lastUsageResponseAt)
+    }
+
+    static func usageMCPPayload(connected: Bool, fiveHour: CodexFiveHourUsage?, weekly: CodexWeeklyUsage?,
+                                credits: [CodexResetCredit]?, lastResponseAt: Date?, now: Date = Date()) -> [String: Any] {
+        func window(_ percent: Int?, resetsAt: Date?) -> Any {
+            guard let percent else { return NSNull() }
+            let used = min(max(percent, 0), 100)
+            return [
+                "used_percent": used,
+                "remaining_percent": 100 - used,
+                "resets_at": (resetsAt?.ISO8601Format() as Any?) ?? NSNull()
+            ] as [String: Any]
+        }
+        let expirations = credits?.map(\.expiresAt)
+            .filter { $0.isFinite && $0 > now.timeIntervalSince1970 }
+            .sorted()
+            .map { Date(timeIntervalSince1970: $0).ISO8601Format() }
+        return [
+            "codex_connected": connected,
+            "last_rate_limits_response_at": (lastResponseAt?.ISO8601Format() as Any?) ?? NSNull(),
+            "five_hour": window(fiveHour?.usedPercent, resetsAt: fiveHour?.resetsAt),
+            "weekly": window(weekly?.usedPercent, resetsAt: weekly?.resetsAt),
+            "reset_credits": expirations.map {
+                ["available_count": $0.count, "expires_at": $0] as [String: Any]
+            } as Any? ?? NSNull()
+        ]
     }
 
     func startTask(prompt: String, workingDirectory: String) {
@@ -395,7 +452,52 @@ final class CodexAppServerClient {
         let requestID = nextRequestID
         nextRequestID += 1
         pendingRequests[requestID] = kind
+        requestTimeouts[requestID] = Task { [weak self, requestTimeout] in
+            do { try await Task.sleep(for: requestTimeout) } catch { return }
+            self?.expireRequest(requestID)
+        }
         write(["id": requestID, "method": method, "params": params])
+    }
+
+    private func expireRequest(_ id: Int) {
+        requestTimeouts.removeValue(forKey: id)
+        guard let request = pendingRequests.removeValue(forKey: id) else { return }
+        switch request {
+        case .weeklyUsage:
+            // Leave the last good values visible. The next refresh can send a new read.
+            break
+        case .initialize:
+            isConnected = false
+            activity = .failed
+            message = "Codex App Server가 연결 요청에 응답하지 않았습니다."
+            cleanUpProcess()
+            scheduleReconnect()
+        case .threadStart:
+            activity = .failed
+            message = "Codex 작업 시작 응답을 받지 못했습니다. 다시 요청하기 전에 작업 상태를 확인하세요."
+        case .turnStart:
+            // The request may already have been accepted. Do not replay it.
+            message = "Codex 작업 시작 응답을 받지 못했습니다. 다시 요청하기 전에 작업 상태를 확인하세요."
+        }
+    }
+
+    private func finishInitialization() {
+        let initializing = pendingRequests.first { request in
+            if case .initialize = request.value { return true }
+            return false
+        }
+        if let id = initializing?.key {
+            pendingRequests.removeValue(forKey: id)
+            requestTimeouts.removeValue(forKey: id)?.cancel()
+        }
+        guard !isConnected else { return }
+        automaticReconnectCount = 0
+        sendNotification(method: "initialized", params: [:])
+        isConnected = true
+        activity = .idle
+        message = "Codex App Server 연결됨"
+        refreshWeeklyUsage()
+        startUsageRefreshLoop()
     }
 
     private func sendNotification(method: String, params: [String: Any]) {
@@ -422,15 +524,7 @@ final class CodexAppServerClient {
     private func handleProtocolObject(_ object: [String: Any]) {
         if let method = object["method"] as? String {
             if method == "initialize" {
-                reconnectTask?.cancel()
-                reconnectTask = nil
-                automaticReconnectCount = 0
-                sendNotification(method: "initialized", params: [:])
-                isConnected = true
-                activity = .idle
-                message = "Codex App Server 연결됨"
-                refreshWeeklyUsage()
-                startUsageRefreshLoop()
+                finishInitialization()
                 return
             }
             if let requestID = object["id"] as? Int,
@@ -487,6 +581,7 @@ final class CodexAppServerClient {
 
         guard let requestID = object["id"] as? Int,
               let request = pendingRequests.removeValue(forKey: requestID) else { return }
+        requestTimeouts.removeValue(forKey: requestID)?.cancel()
         if let error = object["error"] as? [String: Any] {
             if case .weeklyUsage = request {
                 // Rate-limit reads can fail transiently while a turn is
@@ -495,17 +590,13 @@ final class CodexAppServerClient {
             }
             activity = .failed
             message = "Codex 오류: \((error["message"] as? String) ?? "알 수 없는 오류")"
+            if case .initialize = request { cleanUpProcess() }
             return
         }
 
         switch request {
         case .initialize:
-            sendNotification(method: "initialized", params: [:])
-            isConnected = true
-            activity = .idle
-            message = "Codex App Server 연결됨"
-            refreshWeeklyUsage()
-            startUsageRefreshLoop()
+            finishInitialization()
         case let .threadStart(prompt, workingDirectory):
             guard let result = object["result"] as? [String: Any],
                   let thread = result["thread"] as? [String: Any],
@@ -521,8 +612,13 @@ final class CodexAppServerClient {
             activity = .running
             message = "Codex 작업 중"
         case .weeklyUsage:
-            let usage = Self.usage(from: object["result"] as? [String: Any])
-            if let credits = Self.resetCredits(from: object["result"] as? [String: Any]) {
+            let result = object["result"] as? [String: Any]
+            let usage = Self.usage(from: result)
+            let credits = Self.resetCredits(from: result)
+            if usage.fiveHour != nil || usage.weekly != nil || credits != nil {
+                lastUsageResponseAt = Date()
+            }
+            if let credits {
                 resetCredits = credits
             }
             fiveHourUsage = Self.retainedUsage(existing: fiveHourUsage, refreshed: usage.fiveHour)
@@ -620,9 +716,13 @@ final class CodexAppServerClient {
             message = "Codex App Server가 종료되었습니다. (종료 코드 \(status))"
         }
         cleanUpProcess()
-        guard shouldReconnect else { return }
+        if shouldReconnect { scheduleReconnect() }
+    }
+
+    private func scheduleReconnect() {
+        guard reconnectTask == nil, automaticReconnectCount < 3 else { return }
         automaticReconnectCount += 1
-        message = "Codex App Server가 종료되어 자동으로 다시 연결하는 중…"
+        message = "Codex App Server에 자동으로 다시 연결하는 중…"
         reconnectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self else { return }
@@ -640,6 +740,9 @@ final class CodexAppServerClient {
     }
 
     private func cleanUpProcess() {
+        connectionID = nil
+        for timeout in requestTimeouts.values { timeout.cancel() }
+        requestTimeouts.removeAll()
         usageRefreshTask?.cancel()
         usageRefreshTask = nil
         lastUsageRefreshAt = nil
@@ -881,9 +984,11 @@ final class CodexAppServerClient {
             for windowKey in ["primary", "secondary"] {
                 guard let window = limit[windowKey] as? [String: Any],
                       let duration = number(window["windowDurationMins"]),
-                      let usedPercent = number(window["usedPercent"]) else { continue }
-                let resetsAt = number(window["resetsAt"]).map { Date(timeIntervalSince1970: $0) }
-                let roundedUsedPercent = Int(usedPercent.rounded())
+                      let usedPercent = number(window["usedPercent"]),
+                      let roundedUsedPercent = Int(exactly: usedPercent.rounded()) else { continue }
+                let resetsAt = number(window["resetsAt"]).flatMap {
+                    $0.isFinite ? Date(timeIntervalSince1970: $0) : nil
+                }
                 if duration == 300 {
                     fiveHour = CodexFiveHourUsage(usedPercent: roundedUsedPercent, resetsAt: resetsAt)
                 } else if duration == 10_080 {

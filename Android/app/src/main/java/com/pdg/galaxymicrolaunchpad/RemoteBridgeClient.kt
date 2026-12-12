@@ -10,13 +10,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -185,7 +184,10 @@ class RemoteBridgeClient(context: Context) {
         get() = approvalSoundEnabled
 
     /** Called on the main thread when a Codex task completion is observed. */
-    var onCodexCompletion: ((playSound: Boolean) -> Unit)? = null
+    var onCodexCompletion: (() -> Unit)? = null
+    private val completionSoundPlayer = CompletionSoundPlayer(
+        appContext, { selectedCompletionSoundFile }, { selectedCompletionSoundVolume }
+    )
     /** Called on the main thread when Codex enters running state. */
     var onCodexRunning: (() -> Unit)? = null
     /** Called on the main thread when a new approval request is received. */
@@ -419,7 +421,10 @@ class RemoteBridgeClient(context: Context) {
                 writer?.append(hello.toString())?.append('\n')
                 writer?.flush()
                 readLoop(target, generation)
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
+                if (started && generation == connectionGeneration) {
+                    Log.i("LinkDeckBridge", "Socket ended: ${failure.javaClass.simpleName}")
+                }
                 setConnection(RemoteConnectionState.Disconnected, generation)
             } finally {
                 runCatching { target.close() }
@@ -449,18 +454,24 @@ class RemoteBridgeClient(context: Context) {
     }
 
     private fun readLoop(target: Socket, generation: Int) {
-        val reader = BufferedReader(InputStreamReader(target.getInputStream(), Charsets.UTF_8))
+        val reader = RemoteBridgeLineReader(target.getInputStream())
         var consecutiveTimeouts = 0
         while (started && generation == connectionGeneration && !target.isClosed) {
             try {
-                val line = reader.readLine() ?: break
+                val line = reader.readLine() ?: run {
+                    Log.i("LinkDeckBridge", "Socket closed by peer")
+                    return
+                }
                 if (!started || generation != connectionGeneration) break
                 lastResponseAtMillis = SystemClock.elapsedRealtime()
                 consecutiveTimeouts = 0
-                parseState(line)
+                parseState(line, generation)
             } catch (_: SocketTimeoutException) {
                 consecutiveTimeouts += 1
-                if (shouldDisconnectAfterReadTimeout(consecutiveTimeouts)) break
+                if (shouldDisconnectAfterReadTimeout(consecutiveTimeouts)) {
+                    Log.i("LinkDeckBridge", "Socket ended after consecutive read timeouts")
+                    break
+                }
                 val currentWriter = writer ?: break
                 synchronized(currentWriter) {
                     currentWriter.append("{\"type\":\"ping\",\"protocolVersion\":3}\n")
@@ -470,8 +481,7 @@ class RemoteBridgeClient(context: Context) {
         }
     }
 
-    private fun parseState(line: String) {
-        val generation = connectionGeneration
+    private fun parseState(line: String, generation: Int) {
         runCatching {
             val state = JSONObject(line)
             when (state.optString("type")) {
@@ -611,6 +621,14 @@ class RemoteBridgeClient(context: Context) {
                     .putInt("completion", nextCompletionEventId).putString("approvalKey", lastNotifiedApprovalKey).apply()
             }
             mainHandler.post {
+                // The accepted completion was recorded before dispatch. A reconnect can
+                // supersede the screen update, but must not discard this notification.
+                if (completionEvent) {
+                    Log.i("LinkDeckBridge", "Completion received; phone sound enabled=$playCompletionSound")
+                    if (playCompletionSound) runCatching { completionSoundPlayer.play() }
+                        .onFailure { Log.w("LinkDeckBridge", "Completion sound failed: ${it.javaClass.simpleName}") }
+                    runCatching { PhoneAlertVibration(appContext).notify(approval = false) }
+                }
                 if (generation != connectionGeneration) return@post
                 codexConnected = state.optBoolean("codexConnected", false)
                 macSleepMode = state.optJSONObject("macSleepStatus")?.optString("mode", "unknown") ?: "unknown"
@@ -651,10 +669,7 @@ class RemoteBridgeClient(context: Context) {
                     PhoneAlertVibration(appContext).notify(approval = true)
                     onCodexApproval?.invoke()
                 }
-                if (completionEvent) {
-                    PhoneAlertVibration(appContext).notify(approval = false)
-                    onCodexCompletion?.invoke(playCompletionSound)
-                }
+                if (completionEvent) onCodexCompletion?.invoke()
             }
         }
     }

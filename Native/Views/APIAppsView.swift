@@ -2,44 +2,22 @@ import SwiftUI
 
 struct APIAppsView: View {
     @Environment(\.colorScheme) private var colorScheme
-    private enum Layout: String, CaseIterable {
-        case list, grid, compact
-
-        var title: String {
-            switch self {
-            case .list: "리스트"
-            case .grid: "그리드"
-            case .compact: "간단한 목록"
-            }
-        }
-
-        var icon: String {
-            switch self {
-            case .list: "list.bullet"
-            case .grid: "square.grid.2x2"
-            case .compact: "line.3.horizontal"
-            }
-        }
-    }
-
     let store: LaunchpadStore
-    @Binding var selection: MainScreen
-    let onOpenSettings: () -> Void
     var isWidget = false
+    @AppStorage(ExternalTunnelsView.storageKey) private var savedExternalTunnels = Data()
     @State private var apps: [RegisteredAppAPI] = []
     @State private var statuses: [String: AppAPIMCPBridge.ConnectionStatus] = [:]
     @State private var statusRevisions: [String: Int] = [:]
     @State private var isDropTargeted = false
     @State private var dropError: String?
     @State private var lastDiscovery = Date.distantPast
-    @AppStorage("linkdeck.api-apps-layout") private var layout: Layout = .list
 
     var body: some View {
         Group {
             if isWidget {
                 widgetContent
             } else {
-                appWindowContent
+                appContent
             }
         }
         .task { await refreshApps() }
@@ -54,16 +32,8 @@ struct APIAppsView: View {
         .onChange(of: store.smartphonePages) { lastDiscovery = .distantPast }
     }
 
-    private var appWindowContent: some View {
-        VStack(spacing: 0) {
-            appContent
-        }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                headerControls
-            }
-        }
-        .toolbarBackground(.hidden, for: .windowToolbar)
+    private var appContent: some View {
+        appList
         .contentShape(Rectangle())
         .overlay {
             if isDropTargeted {
@@ -90,6 +60,10 @@ struct APIAppsView: View {
                     let status = statuses[app.id]
                     let approved = app.approved
                     HStack(spacing: 8) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
+                            .resizable()
+                            .frame(width: 16, height: 16)
+                            .accessibilityHidden(true)
                         Text(app.manifest.name)
                             .font(.callout.weight(.medium))
                             .lineLimit(1)
@@ -110,113 +84,59 @@ struct APIAppsView: View {
         .scrollIndicators(.hidden)
     }
 
-    private var headerControls: some View {
-            HStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    ForEach(Layout.allCases, id: \.self) { item in
-                        Button { layout = item } label: {
-                            Image(systemName: item.icon)
-                                .font(.system(size: 12, weight: .regular))
-                                .frame(width: 27.09, height: 20.2)
-                                .background(layout == item ? Color(white: 80 / 255) : .clear,
-                                            in: RoundedRectangle(cornerRadius: 5))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(item.title)
-                        .accessibilityAddTraits(layout == item ? .isSelected : [])
-                        .help(item.title)
-                    }
-                }
-                .foregroundStyle(Color(white: 210 / 255))
-                .background(Color(white: 25 / 255), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(white: 56 / 255), lineWidth: 0.5))
-                HStack(spacing: 3) {
-                    screenButton(.smartphoneButtons, title: "휴대폰", icon: "iphone")
-                    screenButton(.apiApps, title: "API 앱", icon: "point.3.connected.trianglepath.dotted")
-                }
-                .padding(.leading, 6.5)
-                Button(action: onOpenSettings) { Image(systemName: "gearshape") }
-                    .font(.system(size: 16))
-                    .foregroundStyle(Color(white: 148 / 255))
-                    .frame(width: 18, height: 24)
-                    .padding(.leading, 23.8)
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("설정")
-            }
-            .padding(.trailing, 6)
-            .frame(height: 24)
-    }
-
-    private var appContent: some View {
-            Group {
-            if apps.isEmpty {
+    private var appList: some View {
+        Group {
+            if apps.isEmpty && ExternalTunnelsView.registrations(in: savedExternalTunnels).isEmpty {
                 Text("API 앱을 여기에 드래그하세요.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if layout == .grid {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], spacing: 10) {
-                        ForEach(apps) { app in
-                            let status = statuses[app.id] ?? .idle
-                            VStack(spacing: 8) {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
-                                    .resizable().frame(width: 36, height: 36)
-                                Text(app.manifest.name)
-                                    .font(.callout).lineLimit(1)
-                                statusLabel(status, approved: app.approved)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .padding(.horizontal, 6)
-                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
-                            .contextMenu { approvalMenu(for: app) }
-                        }
-                    }
-                    .padding(12)
-                }
             } else {
                 ScrollView {
-                LazyVStack(spacing: 0) {
-                ForEach(apps) { app in
-                    let status = statuses[app.id] ?? .idle
-                    HStack(spacing: 11) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
-                            .resizable().frame(width: layout == .compact ? 16 : 28, height: layout == .compact ? 16 : 28)
-                        Text(app.manifest.name)
-                            .font(.custom("Helvetica", size: 14))
-                            .foregroundStyle(colorScheme == .dark ? Color(white: 215 / 255) : .primary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        statusLabel(status, approved: app.approved, compact: true)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: layout == .compact ? 28 : 44)
-                    .overlay(alignment: .top) {
-                        if app.id != apps.first?.id {
-                            Rectangle().fill(colorScheme == .dark ? Color(white: 55 / 255) : Color.primary.opacity(0.15))
-                                .frame(height: 1).padding(.leading, 20)
+                    LazyVStack(spacing: 0) {
+                        ForEach(apps) { app in
+                            registeredAppRow(app)
                         }
+                        ExternalTunnelsView(presentation: .apiApps(separatesFromApps: !apps.isEmpty))
                     }
-                    .contentShape(Rectangle())
-                    .contextMenu { approvalMenu(for: app) }
-                }
-                }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .background {
+            APIAppsBackdrop(material: .popover)
+                .allowsHitTesting(false)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
+    }
+
+    private func registeredAppRow(_ app: RegisteredAppAPI) -> some View {
+        HStack(spacing: 11) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: app.appURL.path))
+                .resizable().frame(width: 16, height: 16)
+            Text(app.manifest.name)
+                .font(.custom("Helvetica", size: 14))
+                .foregroundStyle(colorScheme == .dark ? Color(white: 215 / 255) : .primary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            statusLabel(statuses[app.id] ?? .idle, approved: app.approved)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .overlay(alignment: .top) {
+            if app.id != apps.first?.id {
+                Rectangle().fill(colorScheme == .dark ? Color(white: 55 / 255) : Color.primary.opacity(0.15))
+                    .frame(height: 1).padding(.leading, 20)
             }
-            .background {
-                APIAppsBackdrop(material: .popover)
-                    .allowsHitTesting(false)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(.primary.opacity(0.1), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+        }
+        .contentShape(Rectangle())
+        .contextMenu { approvalMenu(for: app) }
     }
 
     private func registerDroppedApps(_ urls: [URL]) -> Bool {
@@ -264,23 +184,6 @@ struct APIAppsView: View {
     }
 
     @ViewBuilder
-    private func screenButton(_ screen: MainScreen, title: String, icon: String) -> some View {
-        let selected = selection == screen
-        Button { selection = screen } label: {
-            Image(systemName: icon)
-                .font(.system(size: 10))
-                .frame(width: 21.13, height: 19.62)
-                .foregroundStyle(selected ? Color.orange : Color(white: 180 / 255))
-                .background(selected ? Color(red: 51 / 255, green: 33 / 255, blue: 17 / 255) : Color(white: 28 / 255),
-                            in: RoundedRectangle(cornerRadius: 7.5))
-                .overlay(RoundedRectangle(cornerRadius: 7.5).stroke(selected ? Color.orange : Color(white: 64 / 255), lineWidth: 0.75))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .help(title)
-    }
-
-    @ViewBuilder
     private func approvalMenu(for app: RegisteredAppAPI) -> some View {
         if !app.approved {
             Button("연결 허용") {
@@ -298,11 +201,11 @@ struct APIAppsView: View {
         .help("버튼 등록은 유지합니다. 다시 추가하려면 앱을 API 목록에 드래그하세요.")
     }
 
-    private func statusLabel(_ status: AppAPIMCPBridge.ConnectionStatus, approved: Bool, compact: Bool = false) -> some View {
+    private func statusLabel(_ status: AppAPIMCPBridge.ConnectionStatus, approved: Bool) -> some View {
         HStack(spacing: 4.5) {
             APIActivityIndicator(status: status, approved: approved)
             Text(status.rawValue)
-                .font(compact ? .custom("AppleSDGothicNeo-Regular", size: 11) : .callout)
+                .font(.custom("AppleSDGothicNeo-Regular", size: 11))
                 .foregroundStyle(colorScheme == .dark ? Color(white: 155 / 255) : .secondary)
         }
         .fixedSize()
@@ -363,8 +266,13 @@ struct MainWindowModeSize: NSViewRepresentable {
     let compact: Bool
     let translucent: Bool
     let positionLocked: Bool
+    let placement: MainWindowModePlacement
 
-    func makeNSView(context: Context) -> WindowView { WindowView() }
+    func makeNSView(context: Context) -> WindowView {
+        let view = WindowView()
+        view.placement = placement
+        return view
+    }
     func updateNSView(_ view: WindowView, context: Context) {
         view.compact = compact
         view.translucent = translucent
@@ -373,21 +281,26 @@ struct MainWindowModeSize: NSViewRepresentable {
     }
 
     final class WindowView: NSView {
+        private static let compactContentSize = NSSize(width: 360, height: 300)
         var compact = false
         var translucent = false
         var positionLocked = false
         var appliedCompact: Bool?
         var expandedFrame: NSRect?
+        var placement = MainWindowModePlacement()
+        private var appliedAPIAppsMode = false
         private var originalBackground: (color: NSColor?, isOpaque: Bool)?
         private var originalMovability: Bool?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            if let window { placement.window = window }
             DispatchQueue.main.async { self.applySize() }
         }
 
         func applySize() {
             guard let window else { return }
+            let enteringAPIApps = translucent && !appliedAPIAppsMode
             if positionLocked, originalMovability == nil {
                 originalMovability = window.isMovable
                 window.isMovable = false
@@ -411,19 +324,120 @@ struct MainWindowModeSize: NSViewRepresentable {
                toolbar.items.first?.itemIdentifier != .flexibleSpace {
                 toolbar.insertItem(withItemIdentifier: .flexibleSpace, at: 0)
             }
-            guard appliedCompact != compact else { return }
-            if compact {
-                expandedFrame = window.frame
-                window.toolbarStyle = .unifiedCompact
-                window.contentMinSize = NSSize(width: 360, height: 240)
-                window.contentMaxSize = NSSize(width: 420, height: 400)
-                window.setContentSize(NSSize(width: 420, height: 400))
-            } else {
-                window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-                window.contentMinSize = NSSize(width: 1100, height: 640)
-                if let expandedFrame { window.setFrame(expandedFrame, display: true) }
+            if appliedCompact != compact {
+                if compact {
+                    expandedFrame = window.frame
+                    window.toolbarStyle = .unifiedCompact
+                    window.contentMinSize = Self.compactContentSize
+                    window.contentMaxSize = Self.compactContentSize
+                    window.setContentSize(Self.compactContentSize)
+                } else {
+                    window.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                    window.contentMinSize = NSSize(width: 1100, height: 640)
+                    if let expandedFrame { window.setFrame(expandedFrame, display: true) }
+                }
+                appliedCompact = compact
             }
-            appliedCompact = compact
+            appliedAPIAppsMode = translucent
+            if enteringAPIApps {
+                placement.restoreAPIAppsPosition()
+                // SwiftUI also updates the window's content constraints after the mode changes.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.translucent, self.appliedAPIAppsMode else { return }
+                    self.placement.restoreAPIAppsPosition()
+                }
+            }
         }
     }
+}
+
+@MainActor
+final class MainWindowModePlacement {
+    weak var window: NSWindow?
+    private var apiAppsPosition: APIAppsWindowPosition?
+
+    func captureAPIAppsPosition() {
+        guard let window, !window.isMiniaturized, !window.styleMask.contains(.fullScreen) else { return }
+        let frame = window.frame
+        let center = NSPoint(x: frame.midX, y: frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? window.screen else { return }
+        apiAppsPosition = APIAppsWindowPosition(windowFrame: frame, displayID: screen.displayID,
+                                               visibleFrame: screen.visibleFrame)
+    }
+
+    func restoreAPIAppsPosition() {
+        guard let apiAppsPosition, let window, let screen = window.screen ?? NSScreen.main else { return }
+        let frame = apiAppsPosition.restoredFrame(size: window.frame.size, defaultScreen: screen.visibleFrame,
+                                                  displays: NSScreen.screens.map { ($0.displayID, $0.visibleFrame) })
+        if window.frame != frame { window.setFrame(frame, display: true) }
+    }
+}
+
+struct APIAppsWindowPosition {
+    private let displayID: UInt32?
+    private let absoluteTopLeft: NSPoint
+    private let displayOffset: NSPoint
+
+    init(windowFrame: NSRect, displayID: UInt32?, visibleFrame: NSRect) {
+        self.displayID = displayID
+        absoluteTopLeft = NSPoint(x: windowFrame.minX, y: windowFrame.maxY)
+        displayOffset = NSPoint(x: windowFrame.minX - visibleFrame.minX, y: visibleFrame.maxY - windowFrame.maxY)
+    }
+
+    @MainActor
+    func restoredFrame(size: NSSize, defaultScreen: NSRect, displays: [(id: UInt32?, visibleFrame: NSRect)]) -> NSRect {
+        if let displayID, let screen = displays.first(where: { $0.id == displayID })?.visibleFrame {
+            let topLeft = NSPoint(x: screen.minX + displayOffset.x, y: screen.maxY - displayOffset.y)
+            return AppDelegate.clampedMainWindowFrame(size: size, topLeft: topLeft, screen: screen)
+        }
+        return AppDelegate.restoredMainWindowFrame(size: size, topLeft: absoluteTopLeft, defaultScreen: defaultScreen,
+                                                 screens: displays.map(\.visibleFrame))
+    }
+}
+
+private extension NSScreen {
+    var displayID: UInt32? { (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
+}
+
+struct CompactModeToolbar: View {
+    @Binding var selection: MainScreen
+    let onOpenSettings: () -> Void
+    var body: some View {
+            HStack(spacing: 0) {
+                HStack(spacing: 3) {
+                    screenButton(.smartphoneButtons, title: "휴대폰", icon: "iphone")
+                        .padding(.trailing, 14)
+                    screenButton(.apiApps, title: "API 앱", icon: "point.3.connected.trianglepath.dotted")
+                    screenButton(.folderSync, title: "폴더 싱크", icon: "arrow.triangle.2.circlepath")
+                }
+                .padding(.leading, 6.5)
+                Button(action: onOpenSettings) { Image(systemName: "gearshape") }
+                    .font(.system(size: 16))
+                    .foregroundStyle(Color(white: 148 / 255))
+                    .frame(width: 18, height: 24)
+                    .padding(.leading, 23.8)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("설정")
+            }
+            .padding(.trailing, 6)
+            .frame(height: 24)
+    }
+
+    @ViewBuilder
+    private func screenButton(_ screen: MainScreen, title: String, icon: String) -> some View {
+        let selected = selection == screen
+        Button { selection = screen } label: {
+            Image(systemName: icon)
+                .font(.system(size: 10))
+                .frame(width: 21.13, height: 19.62)
+                .foregroundStyle(selected ? Color.orange : Color(white: 180 / 255))
+                .background(selected ? Color(red: 51 / 255, green: 33 / 255, blue: 17 / 255) : Color(white: 28 / 255),
+                            in: RoundedRectangle(cornerRadius: 7.5))
+                .overlay(RoundedRectangle(cornerRadius: 7.5).stroke(selected ? Color.orange : Color(white: 64 / 255), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title)
+    }
+
 }

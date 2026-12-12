@@ -69,7 +69,7 @@ final class ChatGPTTunnelController {
             .first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
 
-    func connect(store: LaunchpadStore, folderSyncStore: FolderPairStore, runner: MacActionRunner) {
+    func connect(store: LaunchpadStore, folderSyncStore: FolderPairStore, codex: CodexAppServerClient, runner: MacActionRunner) {
         guard !isActive else { return }
         guard let executable = Self.executable else {
             message = "tunnel-client가 없습니다. 안내의 설치 명령을 먼저 실행하세요."
@@ -86,6 +86,7 @@ final class ChatGPTTunnelController {
                 apiKey: key,
                 store: store,
                 folderSyncStore: folderSyncStore,
+                codex: codex,
                 runner: runner
             )
         }
@@ -96,6 +97,7 @@ final class ChatGPTTunnelController {
         retrySleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         guard task == nil else { return }
+        LinkDeckDiagnosticLog.shared.record("tunnel.connecting")
         isActive = true
         isReady = false
         message = "터널 연결 중…"
@@ -111,6 +113,7 @@ final class ChatGPTTunnelController {
             while !Task.isCancelled {
                 await run()
                 guard self.autoConnect, !Task.isCancelled else { break }
+                LinkDeckDiagnosticLog.shared.record("tunnel.reconnecting", code: delay)
                 self.message = "터널 연결 끊김 · \(delay)초 후 다시 연결합니다."
                 do { try await retrySleep(.seconds(delay)) }
                 catch { break }
@@ -138,11 +141,11 @@ final class ChatGPTTunnelController {
         return (id, key)
     }
 
-    func connectOnStartup(store: LaunchpadStore, folderSyncStore: FolderPairStore, runner: MacActionRunner) {
+    func connectOnStartup(store: LaunchpadStore, folderSyncStore: FolderPairStore, codex: CodexAppServerClient, runner: MacActionRunner) {
         guard !attemptedStartupConnection else { return }
         attemptedStartupConnection = true
         guard autoConnect, !tunnelID.isEmpty else { return }
-        connect(store: store, folderSyncStore: folderSyncStore, runner: runner)
+        connect(store: store, folderSyncStore: folderSyncStore, codex: codex, runner: runner)
     }
 
     func forgetCredential() {
@@ -158,11 +161,40 @@ final class ChatGPTTunnelController {
     func disconnect(disableAutoConnect: Bool = false) {
         if disableAutoConnect { autoConnect = false }
         guard isActive else { return }
+        LinkDeckDiagnosticLog.shared.record("tunnel.disconnect_requested")
         message = "연결 종료 중…"
         isReady = false
         task?.cancel()
         server?.stop()
         if let process, process.isRunning { process.terminate() }
+    }
+
+    nonisolated static func probeHealth(executable: URL, arguments: [String], timeout: Duration = .seconds(5)) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let (results, completion) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let probe = Process()
+        probe.executableURL = executable
+        probe.arguments = arguments
+        probe.environment = ["PATH": "/usr/bin:/bin", "HOME": FileManager.default.homeDirectoryForCurrentUser.path]
+        probe.standardInput = FileHandle.nullDevice
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+        probe.terminationHandler = { process in
+            completion.yield(process.terminationStatus == 0)
+            completion.finish()
+        }
+        do { try probe.run() } catch { return false }
+        let deadline = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            completion.yield(false)
+            completion.finish()
+        }
+        defer {
+            deadline.cancel()
+            if probe.isRunning { kill(probe.processIdentifier, SIGKILL) }
+        }
+        for await ready in results { return ready }
+        return false
     }
 
     private func run(
@@ -171,20 +203,41 @@ final class ChatGPTTunnelController {
         apiKey: String,
         store: LaunchpadStore,
         folderSyncStore: FolderPairStore,
+        codex: CodexAppServerClient,
         runner: MacActionRunner
     ) async {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("linkdeck-tunnel-\(UUID())")
         let healthFile = directory.appendingPathComponent("health.url")
-        let server = LinkDeckMCPServer()
+        let diagnosticPipe = Pipe()
+        diagnosticPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                LinkDeckDiagnosticLog.shared.finishTunnelOutput()
+            }
+            else { LinkDeckDiagnosticLog.shared.consumeTunnelOutput(data) }
+        }
+        defer {
+            diagnosticPipe.fileHandleForReading.readabilityHandler = nil
+            try? diagnosticPipe.fileHandleForReading.close()
+            try? diagnosticPipe.fileHandleForWriting.close()
+            LinkDeckDiagnosticLog.shared.finishTunnelOutput()
+        }
+        let server = LinkDeckMCPServer(connectionTimeout: .seconds(60))
         server.instructionsProvider = { (store.customInstructions, store.customInstructionsRevision) }
         let pipeline = SubtitlePipelineRuntime.shared
         let whisper = pipeline.whisper
         self.server = server
         server.handle = { [weak self] data in
+            if let memo = await LinkDeckMemoMCP.response(to: data) { return memo }
+            let discoveryStart = ContinuousClock.now
             let catalog = LinkDeckMCPHandler.buttons(macPages: store.pages, phonePages: store.smartphonePages)
-            return await pipeline.response(to: data, apps: RegisteredAppAPI.discover(buttons: catalog)) {
+            let apps = RegisteredAppAPI.discover(buttons: catalog)
+            LinkDeckDiagnosticLog.shared.recordTiming("timing.app.discovery", since: discoveryStart)
+            return await pipeline.response(to: data, apps: apps) {
                 await StableWhisperMCPBridge.response(to: data, client: whisper, executable: StableWhisperMCPBridge.executable()) {
-                    LinkDeckMCPHandler.response(to: data, buttons: catalog, customInstructions: store.customInstructions, folderSyncStore: folderSyncStore) { button in
+                    LinkDeckMCPHandler.response(to: data, buttons: catalog, customInstructions: store.customInstructions, folderSyncStore: folderSyncStore, codexUsage: codex.usageMCPPayload) { button in
+                        try Task.checkCancellation()
                         let result = try runner.execute(button.action, commandFileID: button.commandFileID)
                         self?.lastAction = button.title + ": " + result
                         return result
@@ -210,38 +263,46 @@ final class ChatGPTTunnelController {
             process.arguments = LinkDeckTunnelLaunch.supervisedArguments(executable: executable.path, arguments: launch.arguments)
             process.environment = launch.environment
             process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            process.standardOutput = diagnosticPipe
+            process.standardError = diagnosticPipe
             try process.run()
             self.process = process
+            LinkDeckDiagnosticLog.shared.record("tunnel.started")
             var misses = 0
+            var wasReady = false
             while !Task.isCancelled && process.isRunning {
                 let pid = process.processIdentifier
-                let ready = await Task.detached(priority: .utility) {
-                    let probe = Process()
-                    probe.executableURL = executable
-                    probe.arguments = ["health", "--url-file", healthFile.path, "--pid", String(pid), "--require-control-plane-poll"]
-                    probe.environment = ["PATH": "/usr/bin:/bin", "HOME": FileManager.default.homeDirectoryForCurrentUser.path]
-                    probe.standardOutput = FileHandle.nullDevice
-                    probe.standardError = FileHandle.nullDevice
-                    do {
-                        try probe.run()
-                        probe.waitUntilExit()
-                        return probe.terminationStatus == 0
-                    } catch { return false }
-                }.value
+                let ready = await Self.probeHealth(executable: executable,
+                    arguments: ["health", "--url-file", healthFile.path, "--pid", String(pid), "--require-control-plane-poll"])
                 try Task.checkCancellation()
                 guard process.isRunning else { break }
+                if ready != isReady || (!ready && misses == 0) {
+                    LinkDeckDiagnosticLog.shared.record("tunnel.health", outcome: ready ? "ready" : "unavailable")
+                }
                 isReady = ready
-                if ready { misses = 0; message = "터널 연결됨 · ChatGPT에서 사용할 준비가 됐습니다." }
+                if ready {
+                    wasReady = true
+                    misses = 0
+                    message = "터널 연결됨 · ChatGPT에서 사용할 준비가 됐습니다."
+                }
                 else {
                     misses += 1
                     message = misses < 10 ? "터널 연결 확인 중…" : "터널 응답 없음 · 키와 터널 권한, 네트워크를 확인하세요."
+                    if wasReady, autoConnect, misses >= 10 {
+                        LinkDeckDiagnosticLog.shared.record("tunnel.health", outcome: "restarting")
+                        break
+                    }
                 }
                 try await Task.sleep(for: .seconds(3))
             }
-            if !Task.isCancelled { message = "터널 실행이 종료됐습니다. 키와 터널 ID·권한을 확인하세요." }
+            if !process.isRunning {
+                LinkDeckDiagnosticLog.shared.record("tunnel.exited", code: Int(process.terminationStatus))
+            }
+            if !Task.isCancelled, !process.isRunning {
+                message = "터널 실행이 종료됐습니다. 키와 터널 ID·권한을 확인하세요."
+            }
         } catch {
+            LinkDeckDiagnosticLog.shared.record("tunnel.failed", outcome: Task.isCancelled ? "cancelled" : "error", code: (error as NSError).code)
             message = Task.isCancelled ? "연결 안 됨" : "터널을 시작하지 못했습니다. 설치 상태와 연결 정보를 확인하세요."
         }
         isReady = false

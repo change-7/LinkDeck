@@ -84,7 +84,7 @@ struct CodexConnectionView: View {
                 case .customInstructions:
                     CustomInstructionsView(store: store)
                 case .registeredAppAPIs:
-                    ChatGPTTunnelView(tunnel: chatGPTTunnel, store: store, folderSyncStore: folderSyncStore, showsRegisteredAppAPIsOnly: true)
+                    ChatGPTTunnelView(tunnel: chatGPTTunnel, store: store, folderSyncStore: folderSyncStore, codex: codex, showsRegisteredAppAPIsOnly: true)
                 case .display:
                     displayPane
                 case .theme:
@@ -169,7 +169,7 @@ struct CodexConnectionView: View {
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)
-            ChatGPTTunnelView(tunnel: chatGPTTunnel, store: store, folderSyncStore: folderSyncStore)
+            ChatGPTTunnelView(tunnel: chatGPTTunnel, store: store, folderSyncStore: folderSyncStore, codex: codex)
         }
     }
 
@@ -576,38 +576,53 @@ struct CodexConnectionView: View {
     private func phoneThemePreview(_ theme: CodexPhoneTheme) -> some View {
         switch theme {
         case .dotConsole:
-            ZStack {
-                Color(red: 0.025, green: 0.04, blue: 0.065)
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text("DOT CONSOLE").font(.system(size: 8, weight: .bold, design: .monospaced))
-                        dotMatrixCompletionMark
-                        Text("RUNNING").font(.system(size: 12, weight: .bold, design: .monospaced))
-                    }
-                    .foregroundStyle(.cyan)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(spacing: 8) {
-                        ForEach(["5-HOUR", "1-WEEK"], id: \.self) { label in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("\(label)  76%").font(.system(size: 8, weight: .bold, design: .monospaced))
-                                HStack(spacing: 2) {
-                                    ForEach(0..<12) { index in
-                                        Circle().fill(index < 9 ? Color.cyan : Color.cyan.opacity(0.15)).frame(width: 4, height: 4)
-                                    }
-                                }
-                                Text(label == "5-HOUR" ? "03:15  ·  3시간 4분" : "10월 27일 15:35  ·  6일+15시간")
-                                    .font(.system(size: 6, design: .monospaced))
+            let panel = Color(red: 0.07, green: 0.11, blue: 0.15)
+            HStack(spacing: 5) {
+                VStack(spacing: 6) {
+                    Canvas { context, _ in
+                        for row in 0..<7 {
+                            for column in 0..<7 {
+                                let dot = CGRect(x: column * 6, y: row * 6, width: 4, height: 4)
+                                let lit = (column - row + 7) % 7 < 2
+                                context.fill(Path(ellipseIn: dot), with: .color(.cyan.opacity(lit ? 1 : 0.18)))
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                            .background(Color.cyan.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.cyan.opacity(0.4)))
                         }
                     }
-                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    Text("Codex 작업 중").font(.system(size: 10, weight: .bold))
+                    Text("RUNNING").foregroundStyle(.cyan)
+                    Text("● Mac   ● Codex").foregroundStyle(.green)
                 }
-                .padding(14)
+                .frame(width: 80)
+                .frame(maxHeight: .infinity)
+                .background(panel, in: RoundedRectangle(cornerRadius: 5))
+                VStack(spacing: 5) {
+                    HStack(spacing: 4) {
+                        ForEach([false, true], id: \.self) { weekly in
+                            VStack(spacing: 5) {
+                                dotMatrixMeter(label: weekly ? "주간" : "5시간", value: weekly ? "95%" : "70%",
+                                               tint: weekly ? .purple : .cyan, filled: weekly ? 11 : 8)
+                                Text(weekly ? "12월 19일 13:19" : "18:19")
+                                Text(weekly ? "6일 21시간 후" : "2시간 52분 후")
+                            }
+                            .padding(5)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(panel, in: RoundedRectangle(cornerRadius: 5))
+                        }
+                    }
+                    VStack(spacing: 5) {
+                        HStack { Text("재설정권"); Spacer(); Text("2개") }.foregroundStyle(.green)
+                        HStack { Text("12월 13일 03:41"); Spacer(); Text("12시간 14분 남음") }
+                        HStack { Text("12월 26일 14:43"); Spacer(); Text("13일 23시간 남음") }
+                    }
+                    .padding(7)
+                    .background(panel, in: RoundedRectangle(cornerRadius: 5))
+                }
             }
+            .font(.system(size: 7, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(7)
+            .background(Color(red: 0.027, green: 0.039, blue: 0.055))
         case .controlCabinet:
             ZStack {
                 if let url = Bundle.module.url(forResource: "ControlCabinetBackground", withExtension: "png"),

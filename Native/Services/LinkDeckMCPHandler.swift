@@ -72,6 +72,7 @@ enum LinkDeckMCPHandler {
                          customInstructions: CustomInstructions = CustomInstructions(),
                          sleepStatus: () -> MacSleepStatus = MacSleepStatus.current,
                          folderSyncStore: FolderPairStore? = nil,
+                         codexUsage: (() -> [String: Any])? = nil,
                          execute: (LinkDeckMCPButton) throws -> String) -> (status: Int, body: Data) {
         func encoded(_ object: [String: Any]) -> Data {
             (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
@@ -174,6 +175,9 @@ enum LinkDeckMCPHandler {
                 ["name": "linkdeck_quit_app", "description": "Request normal macOS termination of the app assigned to an existing LinkDeck app button. Use button_id from linkdeck_list_buttons with can_quit_app=true. The user must enable the button's '플러그인에서 종료 허용' checkbox. Call only when asked to quit that app. Never force-quits; unsaved documents may require confirmation on the Mac. Does not accept arbitrary bundle identifiers or commands.",
                  "inputSchema": ["type": "object", "properties": ["button_id": ["type": "string"]], "required": ["button_id"], "additionalProperties": false],
                  "annotations": ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": false, "idempotentHint": true]],
+                ["name": "linkdeck_get_codex_usage", "description": "Read Codex usage from the Mac LinkDeck's latest App Server data. Returns 5-hour and weekly usage and remaining percentages, window reset times, and available reset-credit expiration times. Timestamps are ISO 8601 UTC. Null means unknown; an empty expiration list means no available credits in the latest data. Check codex_connected and last_rate_limits_response_at before treating cached values as current. No arguments; does not use credits.",
+                 "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
+                 "annotations": ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false]],
                 ["name": "linkdeck_get_sleep_status", "description": "Read the Mac's current caffeinate sleep-prevention state. 불면증 means sleep prevention is active; 숙면 means caffeinate sleep prevention is off (not that the Mac is currently asleep). Checks actual active assertions, not the last button pressed. Other apps may independently prevent sleep.",
                  "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false],
                  "annotations": ["readOnlyHint": true, "destructiveHint": false, "openWorldHint": false]],
@@ -192,8 +196,9 @@ enum LinkDeckMCPHandler {
                 ["name": "linkdeck_folder_sync_start", "description": "Start a saved FolderSync pair using its configured direction and options. Call only when the user explicitly asks to sync. The operation can overwrite or delete files. Use linkdeck_folder_sync_list to find pair_id; omit pair_id to use the selected pair. Returns immediately; check status for completion.",
                  "inputSchema": ["type": "object", "properties": ["pair_id": ["type": "string"]], "additionalProperties": false],
                  "annotations": ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true, "idempotentHint": false]]
-            ] + GitSyncMCP.tools]
+            ] + GitSyncMCP.tools + LinkDeckMemoMCP.tools]
         case "tools/call":
+            guard !Task.isCancelled else { return failure(-32000, "Request ended before execution") }
             guard let name = params["name"] as? String else { return failure(-32602, "Tool name required") }
             let arguments = params["arguments"] as? [String: Any] ?? [:]
             switch name {
@@ -219,6 +224,16 @@ enum LinkDeckMCPHandler {
                 catch { result = toolText(error.localizedDescription, isError: true) }
             case "linkdeck_git_sync_list", "linkdeck_git_sync_start", "linkdeck_git_sync_status", "linkdeck_git_sync_cancel":
                 result = GitSyncMCP.response(name: name, arguments: arguments, store: folderSyncStore?.gitSyncStore)
+            case "linkdeck_get_codex_usage":
+                guard (params["arguments"] == nil || params["arguments"] is [String: Any]), arguments.isEmpty else {
+                    return failure(-32602, "Unexpected arguments")
+                }
+                guard let codexUsage else {
+                    result = toolText("Codex 사용량을 조회할 수 없습니다.", isError: true)
+                    break
+                }
+                let payload = codexUsage()
+                result = ["content": [["type": "text", "text": jsonText(payload)]], "structuredContent": payload]
             case "linkdeck_get_sleep_status":
                 guard arguments.isEmpty else { return failure(-32602, "Unexpected arguments") }
                 let status = sleepStatus()

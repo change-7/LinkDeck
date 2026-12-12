@@ -1,13 +1,14 @@
 package com.pdg.galaxymicrolaunchpad
 
 import android.Manifest
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Movie
 import android.app.TimePickerDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -15,6 +16,7 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Base64
+import android.view.View
 import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -84,6 +86,10 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.ConfirmationNumber
+import androidx.compose.ui.semantics.selected
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DarkMode
@@ -130,14 +136,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -155,6 +161,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
@@ -229,6 +236,15 @@ private val PortraitUsageResetFontSize = 16.sp
 private val LandscapeUsageResetFontSize = 14.sp
 private val MainContentTopPadding = 0.dp
 
+private val ConsoleBase = Color(0xFF070A0E)
+private val ConsolePanel = Color(0xFF121C26)
+private val ConsoleFrame = Color(0xFF273542)
+private val ConsoleSelected = Color(0xFF153340)
+private val ConsoleShape = RoundedCornerShape(9.dp)
+
+private fun Modifier.consolePanel() = background(ConsolePanel, ConsoleShape)
+    .border(1.dp, ConsoleFrame, ConsoleShape)
+
 private data class PhoneSkinStyle(
     val accent: Color,
     val panel: Color,
@@ -241,7 +257,7 @@ private data class PhoneSkinStyle(
 private fun phoneSkinStyle(theme: String): PhoneSkinStyle = when (theme) {
     PixelSpaceCodexPhoneTheme -> PhoneSkinStyle(PixelSpaceMint, Color(0xFF101B2D), PixelSpaceMint, 0.dp, 2.dp)
     DotMatrixCodexPhoneTheme -> PhoneSkinStyle(DotMatrixCyan, DotMatrixBackgroundColor, DotMatrixCyan, 8.dp, 1.dp)
-    DotConsoleCodexPhoneTheme -> PhoneSkinStyle(DotMatrixCyan, Color(0xFF0D1822), Color(0xFF284754), 6.dp, 1.dp)
+    DotConsoleCodexPhoneTheme -> PhoneSkinStyle(DotMatrixCyan, ConsolePanel, ConsoleFrame, 9.dp, 1.dp)
     PixelQuestCodexPhoneTheme -> PhoneSkinStyle(PixelQuestGold, PixelQuestPanel, PixelQuestFrame, 0.dp, 2.dp)
     ControlCabinetCodexPhoneTheme -> PhoneSkinStyle(CabinetAmber, CabinetPanel, CabinetFrame, 3.dp, 1.dp)
     else -> PhoneSkinStyle(Line, Tile, Line, 3.dp, 1.dp, themed = false)
@@ -332,7 +348,6 @@ internal val buttonPages = defaultButtonPages.mapIndexed { pageIndex, page ->
 class MainActivity : ComponentActivity() {
     private lateinit var remoteBridge: RemoteBridgeClient
     private var completionWakeLock: PowerManager.WakeLock? = null
-    private var completionNotificationPlayer: MediaPlayer? = null
     private var isActivityResumed by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -400,13 +415,11 @@ class MainActivity : ComponentActivity() {
         remoteBridge.onCodexRunning = null
         remoteBridge.onCodexApproval = null
         releaseCompletionWakeLock()
-        stopCompletionNotificationSound()
         super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
-    private fun wakeForCodexCompletion(playSound: Boolean) {
-        if (playSound) playCompletionNotificationSound()
+    private fun wakeForCodexCompletion() {
         wakeScreenForCodex()
     }
 
@@ -451,65 +464,6 @@ class MainActivity : ComponentActivity() {
         }, CodexCompletionWakeDurationMillis + 500L)
     }
 
-    private fun playCompletionNotificationSound() {
-        playCompletionNotificationSound(remoteBridge.selectedCompletionSoundFile)
-    }
-
-    private fun playCompletionNotificationSound(customFile: File?) {
-        stopCompletionNotificationSound()
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val player = if (customFile == null) {
-            MediaPlayer.create(this, R.raw.codex_completion_chime, audioAttributes, 0) ?: return
-        } else {
-            MediaPlayer().apply { setAudioAttributes(audioAttributes) }
-        }
-        completionNotificationPlayer = player
-        val completionVolume = remoteBridge.selectedCompletionSoundVolume
-        player.setVolume(completionVolume, completionVolume)
-        player.setOnCompletionListener { finishedPlayer ->
-            if (completionNotificationPlayer === finishedPlayer) {
-                completionNotificationPlayer = null
-            }
-            finishedPlayer.release()
-        }
-        player.setOnErrorListener { failedPlayer, _, _ ->
-            if (completionNotificationPlayer === failedPlayer) completionNotificationPlayer = null
-            failedPlayer.release()
-            if (customFile != null) playCompletionNotificationSound(null)
-            true
-        }
-        if (customFile == null) {
-            runCatching { player.start() }.onFailure {
-                if (completionNotificationPlayer === player) completionNotificationPlayer = null
-                player.release()
-            }
-            return
-        }
-        player.setOnPreparedListener { preparedPlayer ->
-            if (completionNotificationPlayer === preparedPlayer) preparedPlayer.start()
-            else preparedPlayer.release()
-        }
-        runCatching {
-            player.setDataSource(customFile.absolutePath)
-            player.prepareAsync()
-        }.onFailure {
-            if (completionNotificationPlayer === player) completionNotificationPlayer = null
-            player.release()
-            playCompletionNotificationSound(null)
-        }
-    }
-
-    private fun stopCompletionNotificationSound() {
-        completionNotificationPlayer?.let { player ->
-            runCatching { player.stop() }
-            player.release()
-        }
-        completionNotificationPlayer = null
-    }
-
     private fun releaseCompletionWakeLock() {
         completionWakeLock?.let { wakeLock ->
             if (wakeLock.isHeld) wakeLock.release()
@@ -517,6 +471,33 @@ class MainActivity : ComponentActivity() {
         completionWakeLock = null
     }
 
+}
+
+private class LoopingGifView(context: Context) : View(context) {
+    private val movie = context.resources.openRawResource(R.raw.sleepy_dot).use { Movie.decodeStream(it) }
+    private val startedAtMillis = SystemClock.uptimeMillis()
+
+    init {
+        contentDescription = "졸린 도트"
+        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val gif = movie ?: return
+        if (width <= 0 || height <= 0 || gif.width() <= 0 || gif.height() <= 0) return
+        val scale = minOf(width.toFloat() / gif.width(), height.toFloat() / gif.height())
+        val drawWidth = gif.width() * scale
+        val drawHeight = gif.height() * scale
+        val frameTime = ((SystemClock.uptimeMillis() - startedAtMillis) % gif.duration().coerceAtLeast(1)).toInt()
+        gif.setTime(frameTime)
+        canvas.save()
+        canvas.translate((width - drawWidth) / 2f, (height - drawHeight) / 2f)
+        canvas.scale(scale, scale)
+        gif.draw(canvas, 0f, 0f)
+        canvas.restore()
+        postInvalidateOnAnimation()
+    }
 }
 
 @Composable
@@ -551,8 +532,13 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
     val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     var page by remember { mutableStateOf(AppPage.Controls) }
     var buttonPageIndex by rememberSaveable { mutableStateOf(0) }
+    var buttonSwipeDirection by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(remoteBridge.smartphonePages.map { it.id }) {
-        buttonPageIndex = buttonPageIndex.coerceIn(0, (remoteBridge.smartphonePages.size - 1).coerceAtLeast(0))
+        val validIndex = buttonPageIndex.coerceIn(0, (remoteBridge.smartphonePages.size - 1).coerceAtLeast(0))
+        if (validIndex != buttonPageIndex) {
+            buttonSwipeDirection = null
+            buttonPageIndex = validIndex
+        }
     }
     var openFolderAction by remember { mutableStateOf<ControlAction?>(null) }
     val currentFolderAction = openFolderAction?.let { folder ->
@@ -578,6 +564,7 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
     var screenKeepAwakeExpired by remember { mutableStateOf(false) }
     var lastInteractionElapsedMillis by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
     var lastUserInteractionElapsedMillis by remember { mutableStateOf(lastInteractionElapsedMillis) }
+    var idleMascotButtonID by remember { mutableStateOf<String?>(null) }
     var localMessage by remember { mutableStateOf("Mac을 찾는 중…") }
     var dismissedApproval by remember { mutableStateOf<RemoteApproval?>(null) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -700,8 +687,24 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
     val currentButtonPageIndex by rememberUpdatedState(buttonPageIndex)
     val currentButtonPageCount by rememberUpdatedState(remoteBridge.smartphonePages.size)
     val currentSwipeCommitDistancePx by rememberUpdatedState(swipeCommitDistancePx)
+    val visiblePlaceholders = if (isPortrait || page == AppPage.Controls) {
+        currentFolderAction?.let { folderGridItems(it) }
+            ?: remoteBridge.smartphonePages.getOrNull(buttonPageIndex)?.actions
+    } else {
+        null
+    }
+    val idleMascotCandidates = visiblePlaceholders.orEmpty()
+        .filter { it.isPlaceholder }
+        .map { it.id }
+    LaunchedEffect(lastInteractionElapsedMillis, idleMascotCandidates) {
+        idleMascotButtonID = null
+        val remainingMillis = IdleBlackoutTimeoutMillis -
+            (SystemClock.elapsedRealtime() - lastInteractionElapsedMillis)
+        if (remainingMillis > 0L) delay(remainingMillis)
+        idleMascotButtonID = idleMascotCandidates.randomOrNull()
+    }
 
-    Surface(color = Black, modifier = Modifier.fillMaxSize()) {
+    Surface(color = if (remoteBridge.codexPhoneTheme == DotConsoleCodexPhoneTheme) ConsoleBase else Black, modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -730,6 +733,7 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
                                     commitDistancePx = currentSwipeCommitDistancePx
                                 )
                                 if (nextIndex != currentIndex) {
+                                    buttonSwipeDirection = horizontalSwipeTransitionDirection(horizontalDrag)
                                     buttonPageIndex = nextIndex
                                     openFolderAction = null
                                 }
@@ -755,6 +759,7 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
                 }
             ) {
             Header(
+                showUsage = page != AppPage.Codex,
                 message = headerMessage,
                 messageColor = when (remoteBridge.commandSucceeded) {
                     true -> Green
@@ -796,6 +801,8 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
                             onMicrophoneToggle = toggleMicrophone,
                             pages = remoteBridge.smartphonePages,
                             pageIndex = buttonPageIndex,
+                            swipeDirection = buttonSwipeDirection,
+                            idleMascotButtonID = idleMascotButtonID,
                             folderAction = currentFolderAction,
                             fiveHourRemaining = remoteBridge.fiveHourRemainingPercent,
                             weeklyRemaining = remoteBridge.remainingPercent,
@@ -806,6 +813,7 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
                             pixelQuestSkin = remoteBridge.codexPhoneTheme == PixelQuestCodexPhoneTheme,
                             onPageChange = {
                                 openFolderAction = null
+                                buttonSwipeDirection = null
                                 buttonPageIndex = it
                             },
                             onConnectionSettings = { showConnectionSettings = true },
@@ -831,7 +839,7 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
                 }
             }
         }
-        if (idleBlackoutEnabled && blackoutVisible) {
+        if (idleBlackoutEnabled && blackoutVisible && idleMascotButtonID == null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -857,6 +865,7 @@ internal fun GalaxyMicroLaunchpadApp(remoteBridge: RemoteBridgeClient, isActivit
         }
         if (showConnectionSettings) {
             BridgeConnectionSettingsDialog(
+                console = remoteBridge.codexPhoneTheme == DotConsoleCodexPhoneTheme,
                 soundOutputTarget = remoteBridge.completionSoundTarget.takeIf { it == remoteBridge.approvalSoundOutputTarget } ?: "",
                 soundOutputTargetEnabled = remoteBridge.connectionState == RemoteConnectionState.Connected,
                 onSoundOutputTargetChanged = remoteBridge::requestSoundOutputTarget,
@@ -914,6 +923,7 @@ private fun BlackoutStatusIndicator(
 
 @Composable
 private fun Header(
+    showUsage: Boolean,
     message: String,
     messageColor: Color,
     connectionState: RemoteConnectionState,
@@ -942,16 +952,7 @@ private fun Header(
         }
         completionBlinkOn = false
     }
-    val pulse = rememberInfiniteTransition(label = "codex-header-pulse")
-    val pulseProgress by pulse.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = CubicBezierEasing(0.9f, 0f, 0.1f, 1f)),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "codex-header-pulse-progress"
-    )
+    val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val pixelSpaceSkin = codexPhoneTheme == PixelSpaceCodexPhoneTheme
     val dotMatrixSkin = codexPhoneTheme == DotMatrixCodexPhoneTheme
     val dotConsoleSkin = codexPhoneTheme == DotConsoleCodexPhoneTheme
@@ -964,23 +965,12 @@ private fun Header(
         pixelQuestSkin -> PixelQuestGold
         else -> Green
     }
-    val workingStatusColor = if (isCodexWorking) {
-        workingAccent.copy(alpha = codexHeaderPulseAlpha("running", pulseProgress))
-    } else {
-        Green
-    }
     val completionStatusColor = if (completionBlinkOn) Green else Green.copy(alpha = 0.25f)
-    val completionRingAlpha by animateFloatAsState(
-        targetValue = if (isCompletion && !completionBlinkOn) 0.25f else 1f,
-        animationSpec = tween((completionBlinkDurationMillis / 8).coerceIn(80L, 450L).toInt()),
-        label = "completion-ring-fade"
-    )
-    val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val density = LocalDensity.current
     val cutoutHeight = WindowInsets.displayCutout.getTop(density)
     val cutout = androidx.core.view.ViewCompat.getRootWindowInsets(LocalView.current)?.displayCutout
-    val topCutouts = cutout?.boundingRects.orEmpty().filter { it.top <= 0 && it.bottom > 0 }
-    val headerHeight = if (isPortrait) with(density) { cutoutHeight.toDp().coerceAtLeast(32.dp) } else 32.dp
+    val topCutouts = cutout?.boundingRects.orEmpty().filter { it.top < cutoutHeight && it.bottom in 1..cutoutHeight }
+    val headerHeight = if (isPortrait) with(density) { cutoutHeight.toDp().coerceAtLeast(32.dp) } else if (dotConsoleSkin) 46.dp else 32.dp
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
@@ -996,19 +986,26 @@ private fun Header(
             val rightStart = if (topCutouts.isEmpty()) centerRight else maxOf(centerRight, (cameraRight - 8.dp).coerceIn(leftWidth, maxWidth))
             Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
               Row(Modifier.width(leftWidth), verticalAlignment = Alignment.CenterVertically) {
-                MacSleepStatusBadge(connectionState, macSleepMode, compact = true)
+                if (dotConsoleSkin) {
+                    val connected = connectionState == RemoteConnectionState.Connected
+                    Box(Modifier.size(7.dp).background(if (connected) Green else TextMuted, RoundedCornerShape(50)))
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (connected) "Mac 연결됨" else "연결 대기", fontSize = 11.sp, color = TextPrimary)
+                    Spacer(Modifier.width(6.dp))
+                }
+                MacSleepStatusBadge(connectionState, macSleepMode, compact = true, flat = dotConsoleSkin)
               }
                 Spacer(Modifier.width(rightStart - leftWidth))
               Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 HeaderActivityStatus(
                     modifier = Modifier.weight(1f),
-                    showMotion = false,
-                    showTaskText = false,
+                    showMotion = dotConsoleSkin,
+                    showTaskText = dotConsoleSkin,
                     isCodexWorking = isCodexWorking,
                     isCompletion = isCompletion,
                     message = message,
                     messageColor = messageColor,
-                    workingStatusColor = workingStatusColor,
+                    workingStatusColor = workingAccent,
                     completionStatusColor = completionStatusColor,
                     pixelSpaceSkin = pixelSpaceSkin,
                     dotMatrixSkin = dotMatrixSkin,
@@ -1017,57 +1014,57 @@ private fun Header(
                 )
               }
             }
-            Canvas(
-                Modifier.fillMaxSize()
-                    .graphicsLayer {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            val blur = if (connectionState == RemoteConnectionState.Connected && isCodexWorking) pulseProgress * 10.dp.toPx() else 0f
-                            renderEffect = if (blur > 0.1f) android.graphics.RenderEffect.createBlurEffect(
-                                blur, 0.1f, android.graphics.Shader.TileMode.DECAL
-                            ).asComposeRenderEffect() else null
-                        }
-                    }
-                    .semantics {
-                        stateDescription = if (connectionState == RemoteConnectionState.Connected) "Connected" else "Disconnected"
-                    }
-            ) {
-                val radius = size.height / 2
-                val ringColor = when {
-                    connectionState != RemoteConnectionState.Connected -> Color(0xFF383838)
-                    else -> Color.White.copy(alpha = completionRingAlpha)
-                }
-                val spread = if (connectionState == RemoteConnectionState.Connected && isCodexWorking) pulseProgress else 0f
-                val extension = radius * spread * 2.4f
-                val bands = 24
-                val innerEdge = 0.5f
-                val peak = 0.8f
-                val bandWidth = radius * (1f - innerEdge) / bands
-                repeat(bands) { index ->
-                    val fraction = innerEdge + (index + 0.5f) * (1f - innerEdge) / bands
-                    val bandRadius = radius * fraction
-                    val ramp = if (fraction < peak) (fraction - innerEdge) / (peak - innerEdge) else (1f - fraction) / (1f - peak)
-                    val feather = ramp * ramp * (3f - 2f * ramp)
-                    val samples = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && spread > 0f) 7 else 1
-                    repeat(samples) { sample ->
-                      val offset = if (samples == 1) 0f else (sample - 3) * spread * 4.dp.toPx()
-                      val weight = if (samples == 1) 1f else when (sample) {
-                          0, 6 -> 1f / 64f
-                          1, 5 -> 6f / 64f
-                          2, 4 -> 15f / 64f
-                          else -> 20f / 64f
-                      }
-                      drawRoundRect(
-                        color = ringColor.copy(alpha = ringColor.alpha * feather * (1f - spread * 0.4f) * weight),
-                        topLeft = Offset(center.x - extension - bandRadius + offset, center.y - bandRadius),
-                        size = Size((extension + bandRadius) * 2, bandRadius * 2),
-                        cornerRadius = CornerRadius(bandRadius),
-                        style = Stroke(width = bandWidth + 0.5f)
+            if (isCodexWorking && !dotConsoleSkin) {
+                val camera = topCutouts.singleOrNull()
+                var canvasOrigin by remember { mutableStateOf(Offset.Zero) }
+                val motion = rememberInfiniteTransition(label = "portrait-camera-ring")
+                val angle by motion.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing)),
+                    label = "portrait-camera-ring-angle"
+                )
+                Canvas(
+                    Modifier.fillMaxSize()
+                        .onGloballyPositioned { canvasOrigin = it.positionInWindow() }
+                        .semantics { stateDescription = "Codex 작업중" }
+                ) {
+                    val ringCenter = camera?.let {
+                        Offset(it.exactCenterX(), it.exactCenterY()) - canvasOrigin
+                    } ?: center
+                    val strokeWidth = if (camera == null) 2.dp.toPx() else 1.dp.toPx()
+                    val radius = camera?.let {
+                        maxOf(it.width(), it.height()) / 2f + strokeWidth / 2f
+                    } ?: 8.dp.toPx()
+                    drawArc(
+                        color = workingAccent,
+                        startAngle = angle,
+                        sweepAngle = 260f,
+                        useCenter = false,
+                        topLeft = ringCenter - Offset(radius, radius),
+                        size = Size(radius * 2f, radius * 2f),
+                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
                     )
-                    }
                 }
             }
         } else {
-            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val workingStatusColor = if (isCodexWorking) {
+                val pulse = rememberInfiniteTransition(label = "codex-header-pulse")
+                val progress by pulse.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(900, easing = CubicBezierEasing(0.9f, 0f, 0.1f, 1f)),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "codex-header-pulse-progress"
+                )
+                workingAccent.copy(alpha = codexHeaderPulseAlpha("running", progress))
+            } else {
+                Green
+            }
+            Row(modifier = if (dotConsoleSkin) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
                         .size(10.dp)
@@ -1079,16 +1076,16 @@ private fun Header(
                 Spacer(Modifier.width(12.dp))
                 Text(
                     when (connectionState) {
-                        RemoteConnectionState.Connected -> "Connected"
-                        RemoteConnectionState.Connecting -> "Connecting to Mac"
-                        RemoteConnectionState.Searching -> "Searching for Mac"
-                        RemoteConnectionState.Disconnected -> "Mac disconnected"
+                        RemoteConnectionState.Connected -> if (dotConsoleSkin) "Mac 연결됨" else "Connected"
+                        RemoteConnectionState.Connecting -> if (dotConsoleSkin) "Mac 연결 중" else "Connecting to Mac"
+                        RemoteConnectionState.Searching -> if (dotConsoleSkin) "Mac 검색 중" else "Searching for Mac"
+                        RemoteConnectionState.Disconnected -> if (dotConsoleSkin) "Mac 연결 끊김" else "Mac disconnected"
                     },
                     color = TextPrimary,
                     fontSize = 16.sp
                 )
                 Spacer(Modifier.width(18.dp))
-                MacSleepStatusBadge(connectionState, macSleepMode)
+                MacSleepStatusBadge(connectionState, macSleepMode, flat = dotConsoleSkin)
                 Spacer(Modifier.width(12.dp))
                 HeaderActivityStatus(
                     modifier = Modifier.weight(1f).padding(end = 12.dp),
@@ -1103,16 +1100,20 @@ private fun Header(
                     pixelQuestSkin = pixelQuestSkin,
                     dotConsoleSkin = dotConsoleSkin
                 )
-                UsageMeter(label = "5시간", remainingPercent = fiveHourRemaining, accent = GaugeCool)
-                Spacer(Modifier.width(10.dp))
-                UsageMeter(label = "주간", remainingPercent = weeklyRemaining, accent = GaugeHigh)
+                if (dotConsoleSkin && !showUsage) {
+                    Text("DOT CONSOLE", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                } else {
+                    UsageMeter("5시간", fiveHourRemaining, if (dotConsoleSkin) DotMatrixCyan else GaugeCool, dotConsoleSkin)
+                    Spacer(Modifier.width(14.dp))
+                    UsageMeter("주간", weeklyRemaining, if (dotConsoleSkin) DotMatrixPurple else GaugeHigh, dotConsoleSkin)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun MacSleepStatusBadge(connectionState: RemoteConnectionState, mode: String, compact: Boolean = false) {
+private fun MacSleepStatusBadge(connectionState: RemoteConnectionState, mode: String, compact: Boolean = false, flat: Boolean = false) {
     val connected = connectionState == RemoteConnectionState.Connected
     val label = if (!connected) "상태 미확인" else when (mode) {
         "insomnia" -> "불면증"
@@ -1130,11 +1131,11 @@ private fun MacSleepStatusBadge(connectionState: RemoteConnectionState, mode: St
         else -> Icons.Outlined.MoreHoriz
     }
     Row(
-        modifier = Modifier.background(color.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
+        modifier = if (flat) Modifier else Modifier.background(color.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
             .border(1.dp, color.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
             .padding(horizontal = if (compact) 4.dp else 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 4.dp)
     ) {
         Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(if (compact) 12.dp else 14.dp))
         Text(text = label, color = color, fontSize = if (compact) 10.sp else 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
@@ -1171,7 +1172,7 @@ private fun HeaderActivityStatus(
                 dotConsoleStyle = dotConsoleSkin
             )
             if (showTaskText) Text(
-                "Codex 작업중",
+                if (dotConsoleSkin) "Codex 작업 중" else "Codex 작업중",
                 color = workingStatusColor,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
@@ -1272,6 +1273,7 @@ private fun RunningStatusIndicator(
 
 @Composable
 private fun BridgeConnectionSettingsDialog(
+    console: Boolean,
     soundOutputTarget: String,
     soundOutputTargetEnabled: Boolean,
     onSoundOutputTargetChanged: (String) -> Unit,
@@ -1291,18 +1293,21 @@ private fun BridgeConnectionSettingsDialog(
     var section by rememberSaveable { mutableStateOf("Mac 연결") }
     val configuration = LocalConfiguration.current
     val isPortrait = configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+    val settingsAccent = if (console) DotMatrixCyan else Green
+    val stepButton = if (console) Modifier.size(40.dp).padding(3.dp).background(ConsoleFrame, ConsoleShape) else Modifier.size(34.dp)
+    val stepValue = if (console) Modifier.width(58.dp) else Modifier
     val sections = listOf("Mac 연결", "알림", "화면", "백그라운드·절전")
     val menuItem: @Composable (String) -> Unit = { title ->
         TextButton(
             onClick = { section = title },
-            modifier = Modifier.background(
-                if (section == title) Green.copy(alpha = 0.12f) else Color.Transparent,
+            modifier = (if (console && !isPortrait) Modifier.fillMaxWidth() else Modifier).background(
+                if (section == title) settingsAccent.copy(alpha = 0.12f) else Color.Transparent,
                 RoundedCornerShape(8.dp)
             )
         ) {
             Text(
                 if (title == "백그라운드·절전") "절전" else title,
-                color = if (section == title) Green else TextMuted,
+                color = if (section == title) settingsAccent else TextMuted,
                 fontWeight = if (section == title) FontWeight.Bold else FontWeight.Normal,
                 fontSize = 13.sp
             )
@@ -1336,7 +1341,7 @@ private fun BridgeConnectionSettingsDialog(
         modifier = Modifier.width((configuration.screenWidthDp - 32).coerceAtMost(if (isPortrait) 440 else 760).dp),
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
         onDismissRequest = onDismiss,
-        containerColor = Tile,
+        containerColor = if (console) ConsolePanel else Tile,
         titleContentColor = TextPrimary,
         textContentColor = TextPrimary,
         title = { Text("설정", color = TextPrimary) },
@@ -1350,14 +1355,14 @@ private fun BridgeConnectionSettingsDialog(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     if (!isPortrait) {
-                        Column(Modifier.width(112.dp)) {
+                        Column(Modifier.width(112.dp).verticalScroll(rememberScrollState())) {
                             sections.forEach { menuItem(it) }
                         }
                     }
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(max = (configuration.screenHeightDp - if (isPortrait) 240 else 170).coerceAtLeast(100).coerceAtMost(420).dp)
+                    .heightIn(max = (configuration.screenHeightDp - if (isPortrait) 240 else if (console) 140 else 170).coerceAtLeast(100).coerceAtMost(420).dp)
                     .verticalScroll(settingsScrollState),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -1375,10 +1380,10 @@ private fun BridgeConnectionSettingsDialog(
                     colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
                         focusedTextColor = TextPrimary,
                         unfocusedTextColor = TextPrimary,
-                        cursorColor = Green,
-                        focusedBorderColor = Green,
+                        cursorColor = settingsAccent,
+                        focusedBorderColor = settingsAccent,
                         unfocusedBorderColor = TextMuted,
-                        focusedLabelColor = Green,
+                        focusedLabelColor = settingsAccent,
                         unfocusedLabelColor = TextMuted,
                         focusedPlaceholderColor = TextMuted,
                         unfocusedPlaceholderColor = TextMuted,
@@ -1400,8 +1405,8 @@ private fun BridgeConnectionSettingsDialog(
                         onCheckedChange = { keepRunningInBackground = it },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Black,
-                            checkedTrackColor = Green,
-                            checkedBorderColor = Green,
+                            checkedTrackColor = settingsAccent,
+                            checkedBorderColor = settingsAccent,
                             uncheckedThumbColor = TextMuted,
                             uncheckedTrackColor = Tile,
                             uncheckedBorderColor = TextMuted
@@ -1425,7 +1430,7 @@ private fun BridgeConnectionSettingsDialog(
                         selected = selectedKey != "always",
                         onClick = { selectedKey = "${selectedMinutes}m" },
                         colors = RadioButtonDefaults.colors(
-                            selectedColor = Green,
+                            selectedColor = settingsAccent,
                             unselectedColor = TextMuted
                         )
                     )
@@ -1438,11 +1443,11 @@ private fun BridgeConnectionSettingsDialog(
                             selectedKey = "${next}m"
                         },
                         enabled = selectedKey != "always" && selectedMinutes > MinScreenOffTimeoutMinutes,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Remove, contentDescription = "시간 줄이기", tint = TextPrimary)
                     }
-                    Text("${selectedMinutes}분", color = TextPrimary, fontSize = 14.sp)
+                    Text("${selectedMinutes}분", modifier = stepValue, textAlign = TextAlign.Center, color = TextPrimary, fontSize = 14.sp)
                     IconButton(
                         onClick = {
                             val next = (selectedMinutes + ScreenOffTimeoutStepMinutes)
@@ -1450,7 +1455,7 @@ private fun BridgeConnectionSettingsDialog(
                             selectedKey = "${next}m"
                         },
                         enabled = selectedKey != "always" && selectedMinutes < MaxScreenOffTimeoutMinutes,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = "시간 늘리기", tint = TextPrimary)
                     }
@@ -1465,7 +1470,7 @@ private fun BridgeConnectionSettingsDialog(
                         selected = selectedKey == "always",
                         onClick = { selectedKey = "always" },
                         colors = RadioButtonDefaults.colors(
-                            selectedColor = Green,
+                            selectedColor = settingsAccent,
                             unselectedColor = TextMuted
                         )
                     )
@@ -1473,7 +1478,7 @@ private fun BridgeConnectionSettingsDialog(
                 }
                 }
                 if (section == "화면") {
-                Spacer(Modifier.height(6.dp))
+                if (!console) Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -1487,11 +1492,11 @@ private fun BridgeConnectionSettingsDialog(
                             )
                         },
                         enabled = draftDisplayKeepAwakeMinutes > MinDisplayKeepAwakeMinutes,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Remove, contentDescription = "화면 유지 시간 줄이기", tint = TextPrimary)
                     }
-                    Text("${draftDisplayKeepAwakeMinutes}분", color = TextPrimary, fontSize = 14.sp)
+                    Text("${draftDisplayKeepAwakeMinutes}분", modifier = stepValue, textAlign = TextAlign.Center, color = TextPrimary, fontSize = 14.sp)
                     IconButton(
                         onClick = {
                             draftDisplayKeepAwakeMinutes = clampDisplayKeepAwakeMinutes(
@@ -1499,7 +1504,7 @@ private fun BridgeConnectionSettingsDialog(
                             )
                         },
                         enabled = draftDisplayKeepAwakeMinutes < MaxDisplayKeepAwakeMinutes,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = "화면 유지 시간 늘리기", tint = TextPrimary)
                     }
@@ -1515,8 +1520,8 @@ private fun BridgeConnectionSettingsDialog(
                         onCheckedChange = { draftIdleBlackoutEnabled = it },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Black,
-                            checkedTrackColor = Green,
-                            checkedBorderColor = Green,
+                            checkedTrackColor = settingsAccent,
+                            checkedBorderColor = settingsAccent,
                             uncheckedThumbColor = TextMuted,
                             uncheckedTrackColor = Tile,
                             uncheckedBorderColor = TextMuted
@@ -1536,11 +1541,11 @@ private fun BridgeConnectionSettingsDialog(
                             )
                         },
                         enabled = draftBlackoutClockSizePercent > MinBlackoutClockSizePercent,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Remove, contentDescription = "플립 시계 작게", tint = TextPrimary)
                     }
-                    Text("${draftBlackoutClockSizePercent}%", color = TextPrimary, fontSize = 14.sp)
+                    Text("${draftBlackoutClockSizePercent}%", modifier = stepValue, textAlign = TextAlign.Center, color = TextPrimary, fontSize = 14.sp)
                     IconButton(
                         onClick = {
                             draftBlackoutClockSizePercent = clampBlackoutClockSizePercent(
@@ -1548,7 +1553,7 @@ private fun BridgeConnectionSettingsDialog(
                             )
                         },
                         enabled = draftBlackoutClockSizePercent < MaxBlackoutClockSizePercent,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = "플립 시계 크게", tint = TextPrimary)
                     }
@@ -1566,11 +1571,11 @@ private fun BridgeConnectionSettingsDialog(
                             )
                         },
                         enabled = draftCompletionBlinkDurationSeconds > MinCompletionBlinkDurationSeconds,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Remove, contentDescription = "완료 깜빡임 시간 줄이기", tint = TextPrimary)
                     }
-                    Text("${draftCompletionBlinkDurationSeconds}초", color = TextPrimary, fontSize = 14.sp)
+                    Text("${draftCompletionBlinkDurationSeconds}초", modifier = stepValue, textAlign = TextAlign.Center, color = TextPrimary, fontSize = 14.sp)
                     IconButton(
                         onClick = {
                             draftCompletionBlinkDurationSeconds = clampCompletionBlinkDurationSeconds(
@@ -1578,7 +1583,7 @@ private fun BridgeConnectionSettingsDialog(
                             )
                         },
                         enabled = draftCompletionBlinkDurationSeconds < MaxCompletionBlinkDurationSeconds,
-                        modifier = Modifier.size(34.dp)
+                        modifier = stepButton
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = "완료 깜빡임 시간 늘리기", tint = TextPrimary)
                     }
@@ -1595,9 +1600,9 @@ private fun BridgeConnectionSettingsDialog(
                             val patterns = AlertVibrationPattern.entries
                             val next = patterns[(selected.ordinal + 1) % patterns.size]
                             if (approval) approvalVibration = next else completionVibration = next
-                        }) { Text("${selected.title} · 변경", color = Green) }
+                        }) { Text("${selected.title} · 변경", color = settingsAccent) }
                         TextButton(onClick = { alertVibration.play(selected) }) {
-                            Text("진동 테스트", color = Green)
+                            Text("진동 테스트", color = settingsAccent)
                         }
                     }
                 }
@@ -1616,7 +1621,7 @@ private fun BridgeConnectionSettingsDialog(
                                 selected = draftSoundOutputTarget == target,
                                 onClick = { draftSoundOutputTarget = target },
                                 enabled = soundOutputTargetEnabled,
-                                colors = RadioButtonDefaults.colors(selectedColor = Green, unselectedColor = TextMuted)
+                                colors = RadioButtonDefaults.colors(selectedColor = settingsAccent, unselectedColor = TextMuted)
                             )
                             Text(label, color = if (soundOutputTargetEnabled) TextPrimary else TextMuted, fontSize = 14.sp)
                         }
@@ -1631,7 +1636,7 @@ private fun BridgeConnectionSettingsDialog(
                         selected = sleepWindowEnabled,
                         onClick = { sleepWindowEnabled = !sleepWindowEnabled },
                         colors = RadioButtonDefaults.colors(
-                            selectedColor = Green,
+                            selectedColor = settingsAccent,
                             unselectedColor = TextMuted
                         )
                     )
@@ -1664,6 +1669,7 @@ private fun BridgeConnectionSettingsDialog(
         },
         confirmButton = {
             TextButton(
+                modifier = if (console) Modifier.width(92.dp).background(settingsAccent, ConsoleShape) else Modifier,
                 onClick = {
                     val nextMacBridgeHost = draftMacBridgeHost.trim()
                     val macBridgeHostChanged = preferences.macBridgeHost != nextMacBridgeHost
@@ -1696,7 +1702,7 @@ private fun BridgeConnectionSettingsDialog(
                     onDismiss()
                 }
             ) {
-                Text("저장", color = Green)
+                Text("저장", color = if (console) ConsoleBase else settingsAccent, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -1712,33 +1718,39 @@ private fun minutesToClock(minutes: Int): Pair<Int, Int> = minutes / 60 to minut
 private fun formatClockMinutes(minutes: Int): String = "%02d:%02d".format(Locale.US, minutes / 60, minutes % 60)
 
 @Composable
-private fun UsageMeter(label: String, remainingPercent: Int?, accent: Color) {
+private fun UsageMeter(label: String, remainingPercent: Int?, accent: Color, flat: Boolean) {
     val clampedPercent = clampUsagePercent(remainingPercent)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Text(label, color = TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Medium)
-        Box(
-            modifier = Modifier
-                .width(38.dp)
-                .height(15.dp)
-                .border(1.dp, TextMuted, RoundedCornerShape(3.dp))
-                .padding(2.dp)
-        ) {
+        Text(label, color = TextMuted, fontSize = if (flat) 12.sp else 10.sp, fontWeight = FontWeight.Medium)
+        if (flat) {
+            Box(Modifier.width(64.dp).height(6.dp).background(ConsoleFrame, RoundedCornerShape(2.dp))) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth((clampedPercent ?: 0) / 100f).background(accent))
+            }
+        } else {
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth((clampedPercent ?: 0) / 100f)
-                    .background(accent, RoundedCornerShape(1.dp))
+                    .width(38.dp)
+                    .height(15.dp)
+                    .border(1.dp, TextMuted, RoundedCornerShape(3.dp))
+                    .padding(2.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth((clampedPercent ?: 0) / 100f)
+                        .background(accent, RoundedCornerShape(1.dp))
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(6.dp)
+                    .background(TextMuted, RoundedCornerShape(1.dp))
             )
         }
-        Box(
-            modifier = Modifier
-                .width(2.dp)
-                .height(6.dp)
-                .background(TextMuted, RoundedCornerShape(1.dp))
-        )
         Text(
             clampedPercent?.let { "$it%" } ?: "--",
             color = if (clampedPercent != null) TextPrimary else TextMuted,
@@ -1757,6 +1769,8 @@ private fun ControlsPage(
     onMicrophoneToggle: (Boolean) -> Unit,
     pages: List<ButtonPage>,
     pageIndex: Int,
+    swipeDirection: Int?,
+    idleMascotButtonID: String?,
     folderAction: ControlAction?,
     fiveHourRemaining: Int?,
     weeklyRemaining: Int?,
@@ -1772,6 +1786,20 @@ private fun ControlsPage(
     onAction: (ControlAction) -> Unit
 ) {
     var nowEpochSeconds by remember { mutableStateOf(System.currentTimeMillis() / 1_000L) }
+    val console = phoneTheme == DotConsoleCodexPhoneTheme
+    val tools: @Composable () -> Unit = {
+        val tool = Modifier.size(48.dp).background(ConsolePanel, ConsoleShape)
+        IconButton(onClick = { onMicrophoneToggle(!microphoneActive) }, enabled = microphoneEnabled,
+            modifier = if (microphoneActive) Modifier.size(48.dp).background(ConsoleSelected, ConsoleShape) else tool) {
+            Icon(if (microphoneActive) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                if (microphoneActive) "마이크 끄기" else "마이크 켜기",
+                tint = if (microphoneActive) DotMatrixCyan else TextMuted)
+        }
+        Spacer(Modifier.width(6.dp))
+        IconButton(onClick = onConnectionSettings, modifier = tool) {
+            Icon(Icons.Outlined.Settings, "연결 설정", tint = TextMuted)
+        }
+    }
     LaunchedEffect(phoneTheme) {
         while (true) {
             nowEpochSeconds = System.currentTimeMillis() / 1_000L
@@ -1787,8 +1815,10 @@ private fun ControlsPage(
                     .padding(start = 16.dp, top = MainContentTopPadding, end = 16.dp, bottom = 10.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("PAGES", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.width(8.dp))
+                    if (!console) {
+                        Text("PAGES", color = TextMuted, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.width(8.dp))
+                    }
                     if (pages.size <= 3) {
                         Row(
                             modifier = Modifier.weight(1f),
@@ -1823,37 +1853,44 @@ private fun ControlsPage(
                             }
                         }
                     }
-                    IconButton(
-                        onClick = { onMicrophoneToggle(!microphoneActive) },
-                        enabled = microphoneEnabled,
-                        modifier = Modifier.size(44.dp)
-                            .background(if (microphoneActive) Green.copy(alpha = 0.18f) else Tile, RoundedCornerShape(12.dp))
-                    ) {
-                        Icon(
-                            if (microphoneActive) Icons.Outlined.Mic else Icons.Outlined.MicOff,
-                            contentDescription = if (microphoneActive) "마이크 끄기" else "마이크 켜기",
-                            tint = if (microphoneActive) Green else TextMuted
-                        )
-                    }
-                    IconButton(onClick = onConnectionSettings, modifier = Modifier.size(44.dp)) {
-                        Icon(Icons.Outlined.Settings, contentDescription = "연결 설정", tint = TextMuted)
+                    if (console) {
+                        Spacer(Modifier.width(6.dp))
+                        tools()
+                    } else {
+                        IconButton(
+                            onClick = { onMicrophoneToggle(!microphoneActive) },
+                            enabled = microphoneEnabled,
+                            modifier = Modifier.size(40.dp)
+                                .background(if (microphoneActive) Green.copy(alpha = 0.18f) else Tile, RoundedCornerShape(12.dp))
+                        ) {
+                            Icon(
+                                if (microphoneActive) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                                contentDescription = if (microphoneActive) "마이크 끄기" else "마이크 켜기",
+                                tint = if (microphoneActive) Green else TextMuted
+                            )
+                        }
+                        IconButton(onClick = onConnectionSettings, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Outlined.Settings, contentDescription = "연결 설정", tint = TextMuted)
+                        }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(if (console) 6.dp else 4.dp))
                 ControlsPageContent(
                     phoneTheme = phoneTheme,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     isPortrait = true,
                     pages = pages,
                     pageIndex = pageIndex,
+                    swipeDirection = swipeDirection,
                     folderAction = folderAction,
+                    idleMascotButtonID = idleMascotButtonID,
                     onPageChange = onPageChange,
                     onOpenFolder = onOpenFolder,
                     onCloseFolder = onCloseFolder,
                     onAction = onAction
                 )
                 Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (phoneTheme == DotConsoleCodexPhoneTheme) {
                         DotConsoleUsageCard("주간 한도", weeklyRemaining, weeklyResetsAt, true, nowEpochSeconds, DotMatrixPurple, compact = true)
                         DotConsoleUsageCard("5시간 한도", fiveHourRemaining, fiveHourResetsAt, false, nowEpochSeconds, DotMatrixCyan, compact = true)
@@ -1888,41 +1925,54 @@ private fun ControlsPage(
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 20.dp, top = MainContentTopPadding, end = 20.dp)
+                    .padding(start = 20.dp, top = MainContentTopPadding, end = 20.dp, bottom = if (console) 12.dp else 0.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .width(148.dp)
-                        .fillMaxHeight()
-                        .padding(end = 22.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("PAGES", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Medium)
-                    Text("Select a button page", color = TextMuted, fontSize = 13.sp)
-                    Spacer(Modifier.height(8.dp))
-                    pages.forEachIndexed { index, buttonPage ->
-                        PageSelector(
-                            phoneTheme = phoneTheme,
-                            page = buttonPage,
-                            selected = index == pageIndex,
-                            onClick = { onPageChange(index) }
-                        )
+                if (console) {
+                    Column(Modifier.width(116.dp).fillMaxHeight()) {
+                        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            pages.forEachIndexed { index, buttonPage ->
+                                PageSelector(phoneTheme, buttonPage, index == pageIndex, { onPageChange(index) })
+                            }
+                        }
+                        Row { tools() }
                     }
-                    Spacer(Modifier.weight(1f))
-                    IconButton(
-                        onClick = { onMicrophoneToggle(!microphoneActive) },
-                        enabled = microphoneEnabled,
-                        modifier = Modifier.size(44.dp)
-                            .background(if (microphoneActive) Green.copy(alpha = 0.18f) else Tile, RoundedCornerShape(12.dp))
+                    Spacer(Modifier.width(12.dp))
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .width(148.dp)
+                            .fillMaxHeight()
+                            .padding(end = 22.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            if (microphoneActive) Icons.Outlined.Mic else Icons.Outlined.MicOff,
-                            contentDescription = if (microphoneActive) "마이크 끄기" else "마이크 켜기",
-                            tint = if (microphoneActive) Green else TextMuted
-                        )
-                    }
-                    IconButton(onClick = onConnectionSettings, modifier = Modifier.size(44.dp)) {
-                        Icon(Icons.Outlined.Settings, contentDescription = "연결 설정", tint = TextMuted)
+                        Text("PAGES", color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Medium)
+                        Text("Select a button page", color = TextMuted, fontSize = 13.sp)
+                        Spacer(Modifier.height(8.dp))
+                        pages.forEachIndexed { index, buttonPage ->
+                            PageSelector(
+                                phoneTheme = phoneTheme,
+                                page = buttonPage,
+                                selected = index == pageIndex,
+                                onClick = { onPageChange(index) }
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        IconButton(
+                            onClick = { onMicrophoneToggle(!microphoneActive) },
+                            enabled = microphoneEnabled,
+                            modifier = Modifier.size(44.dp)
+                                .background(if (microphoneActive) Green.copy(alpha = 0.18f) else Tile, RoundedCornerShape(12.dp))
+                        ) {
+                            Icon(
+                                if (microphoneActive) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                                contentDescription = if (microphoneActive) "마이크 끄기" else "마이크 켜기",
+                                tint = if (microphoneActive) Green else TextMuted
+                            )
+                        }
+                        IconButton(onClick = onConnectionSettings, modifier = Modifier.size(44.dp)) {
+                            Icon(Icons.Outlined.Settings, contentDescription = "연결 설정", tint = TextMuted)
+                        }
                     }
                 }
                 ControlsPageContent(
@@ -1931,7 +1981,9 @@ private fun ControlsPage(
                     isPortrait = false,
                     pages = pages,
                     pageIndex = pageIndex,
+                    swipeDirection = null,
                     folderAction = folderAction,
+                    idleMascotButtonID = idleMascotButtonID,
                     onPageChange = onPageChange,
                     onOpenFolder = onOpenFolder,
                     onCloseFolder = onCloseFolder,
@@ -1949,7 +2001,9 @@ private fun ControlsPageContent(
     isPortrait: Boolean,
     pages: List<ButtonPage>,
     pageIndex: Int,
+    swipeDirection: Int?,
     folderAction: ControlAction?,
+    idleMascotButtonID: String?,
     onPageChange: (Int) -> Unit,
     onOpenFolder: (ControlAction) -> Unit,
     onCloseFolder: () -> Unit,
@@ -1983,7 +2037,7 @@ private fun ControlsPageContent(
             modifier = Modifier.fillMaxSize(),
             transitionSpec = {
                 if (isPortrait && initialState.first != targetState.first) {
-                    val direction = pageTransitionDirection(initialState.first, targetState.first, pages.size)
+                    val direction = pageTransitionDirection(initialState.first, targetState.first, pages.size, swipeDirection)
                     (slideInHorizontally(tween(ButtonPageTransitionDurationMillis, easing = PageTransitionEasing)) { direction * transitionDistancePx } +
                         fadeIn(tween(ButtonPageFadeDurationMillis, easing = PageTransitionEasing))) togetherWith
                         (slideOutHorizontally(tween(ButtonPageTransitionDurationMillis, easing = PageTransitionEasing)) { -direction * transitionDistancePx } +
@@ -1998,7 +2052,7 @@ private fun ControlsPageContent(
         ) { content ->
             val (targetPageIndex, targetFolderAction) = content
             val columnCount = 4
-            val gap = 10.dp
+            val gap = if (phoneTheme == DotConsoleCodexPhoneTheme) 7.dp else 10.dp
             if (targetFolderAction != null) {
                 FolderContentsPage(
                     phoneTheme = phoneTheme,
@@ -2006,6 +2060,7 @@ private fun ControlsPageContent(
                     maxWidth = availableWidth,
                     maxHeight = availableHeight,
                     isPortrait = isPortrait,
+                    idleMascotButtonID = idleMascotButtonID,
                     onCloseFolder = onCloseFolder,
                     onAction = onAction
                 )
@@ -2036,6 +2091,7 @@ private fun ControlsPageContent(
                                 phoneTheme = phoneTheme,
                                 action = action,
                                 tileHeight = tileHeight,
+                                idleMascotButtonID = idleMascotButtonID,
                                 onClick = {
                                     if (action.hasSecondAction && action.nextActionKind == "appFolder") {
                                         onOpenFolder(action.copy(actionKind = "appFolder"))
@@ -2063,6 +2119,7 @@ private fun FolderContentsPage(
     maxWidth: androidx.compose.ui.unit.Dp,
     maxHeight: androidx.compose.ui.unit.Dp,
     isPortrait: Boolean,
+    idleMascotButtonID: String?,
     onCloseFolder: () -> Unit,
     onAction: (ControlAction) -> Unit
 ) {
@@ -2094,6 +2151,7 @@ private fun FolderContentsPage(
                     phoneTheme = phoneTheme,
                     action = action,
                     tileHeight = tileHeight,
+                    idleMascotButtonID = idleMascotButtonID,
                     onClick = { if (action.command == "closeFolder") onCloseFolder() else onAction(action) },
                     onLongClick = action.longPressAction?.let { longAction -> { onAction(longAction) } }
                 )
@@ -2137,7 +2195,8 @@ internal fun folderGridItems(folderAction: ControlAction): List<ControlAction> {
     return items
 }
 
-internal fun pageTransitionDirection(initialPage: Int, targetPage: Int, pageCount: Int): Int {
+internal fun pageTransitionDirection(initialPage: Int, targetPage: Int, pageCount: Int, swipeDirection: Int? = null): Int {
+    if (swipeDirection != null) return swipeDirection
     if (initialPage == targetPage) return 1
     if (initialPage == pageCount - 1 && targetPage == 0) return 1
     if (initialPage == 0 && targetPage == pageCount - 1) return -1
@@ -2154,6 +2213,28 @@ private fun PageSelector(
     compact: Boolean = false
 ) {
     val skin = phoneSkinStyle(phoneTheme)
+    if (phoneTheme == DotConsoleCodexPhoneTheme) {
+        val tint = if (selected) DotMatrixCyan else TextMuted
+        Row(modifier.fillMaxWidth().height(48.dp).clip(ConsoleShape)
+            .background(if (selected) ConsoleSelected else Color.Transparent)
+            .drawBehind {
+                if (selected) {
+                    val edge = 3.dp.toPx()
+                    drawRect(tint, topLeft = if (compact) Offset(0f, size.height - edge) else Offset.Zero,
+                        size = if (compact) Size(size.width, edge)
+                            else Size(edge, size.height))
+                }
+            }.semantics { this.selected = selected }
+            .clickable(onClick = onClick).padding(horizontal = if (compact) 6.dp else 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp, if (compact) Alignment.CenterHorizontally else Alignment.Start)) {
+            Icon(if (page.label == "시스템") Icons.Outlined.DesktopWindows else Icons.Outlined.GridView,
+                null, tint = tint, modifier = Modifier.size(if (compact) 17.dp else 20.dp))
+            Text(page.label, color = tint, fontSize = if (compact) 13.sp else 15.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        return
+    }
     val shape = RoundedCornerShape(skin.cornerRadius)
     Row(
         modifier = modifier
@@ -2188,13 +2269,15 @@ private fun ActionTile(
     phoneTheme: String,
     action: ControlAction,
     tileHeight: androidx.compose.ui.unit.Dp,
+    idleMascotButtonID: String?,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
 ) {
     val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val contentScale = if (isPortrait) (tileHeight.value / 88f).coerceIn(0.1f, 1f) else 1f
     val pixelSpace = phoneTheme == PixelSpaceCodexPhoneTheme
-    val dotMatrix = phoneTheme == DotMatrixCodexPhoneTheme || phoneTheme == DotConsoleCodexPhoneTheme
+    val dotMatrix = phoneTheme == DotMatrixCodexPhoneTheme
+    val console = phoneTheme == DotConsoleCodexPhoneTheme
     val pixelQuest = phoneTheme == PixelQuestCodexPhoneTheme
     val controlCabinet = phoneTheme == ControlCabinetCodexPhoneTheme
     val skin = phoneSkinStyle(phoneTheme)
@@ -2231,8 +2314,9 @@ private fun ActionTile(
         }
     }
     val accent = skin.accent
-    val background = skin.panel
-    val frame = skin.frame
+    val empty = console && action.isPlaceholder
+    val background = if (empty) Color(0xFF0B1016) else skin.panel
+    val frame = if (empty) Color(0xFF1B252E) else skin.frame
     val shape = RoundedCornerShape(skin.cornerRadius)
     androidx.compose.material3.Surface(
         color = if (pressed && themed) androidx.compose.ui.graphics.lerp(background, accent, 0.18f) else background,
@@ -2336,9 +2420,10 @@ private fun ActionTile(
                     }
                     Text(
                         action.label,
-                        color = if (themed && action.accent == TextPrimary) accent else action.accent,
-                        fontFamily = if (themed) FontFamily.Monospace else FontFamily.Default,
+                        color = if (themed && !console && action.accent == TextPrimary) accent else action.accent,
+                        fontFamily = if (themed && !console) FontFamily.Monospace else FontFamily.Default,
                         fontSize = if (isPortrait) PortraitButtonTileLabelFontSize * contentScale else ButtonTileLabelFontSize,
+                        letterSpacing = if (console && isPortrait && action.label.length >= 12) (-0.5).sp else androidx.compose.ui.unit.TextUnit.Unspecified,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
                         maxLines = 2,
@@ -2349,7 +2434,7 @@ private fun ActionTile(
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(top = 3.dp, end = 12.dp)
+                            .padding(top = 3.dp, end = if (console) 6.dp else 12.dp)
                             .clearAndSetSemantics { },
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -2370,6 +2455,11 @@ private fun ActionTile(
                         }
                     }
                 }
+            } else if (action.id == idleMascotButtonID) {
+                AndroidView(
+                    factory = ::LoopingGifView,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
             if (hasLongPressAction) {
                 Canvas(
@@ -2612,7 +2702,8 @@ private fun DotConsoleStatusMotion(activity: String, accent: Color, modifier: Mo
             repeat(7) { column ->
                 val index = row * 7 + column
                 val lit = when (activity) {
-                    "running", "connecting" -> ((phase * 49).toInt() - index + 49) % 49 < 10
+                    "running" -> (column - row + 14 - (phase * 7).toInt()) % 7 in 0..1
+                    "connecting" -> ((phase * 49).toInt() - index + 49) % 49 < 10
                     "completed" -> (row == column + 2 && column < 3) || (row + column == 8 && column >= 2)
                     "waitingForApproval" -> (row == 3 || column == 3) && phase < 0.65f
                     "failed" -> row == column || row + column == 6
@@ -2633,34 +2724,41 @@ private fun DotConsoleStatusPage(
     activityColor: Color,
     nowEpochSeconds: Long
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF071018))) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(ConsoleBase)) {
         val portrait = maxHeight > maxWidth
         val accent = when (activity) {
             "running" -> DotMatrixCyan
             "completed" -> DotMatrixLime
             else -> activityColor
         }
-        Canvas(Modifier.fillMaxSize()) {
-            val pitch = 12.dp.toPx()
-            for (y in 0..(size.height / pitch).toInt()) {
-                for (x in 0..(size.width / pitch).toInt()) {
-                    drawCircle(Color(0xFF203440), 0.7.dp.toPx(), Offset(x * pitch, y * pitch))
-                }
-            }
-        }
-        val panel = Modifier.background(Color(0xFF0D1822), RoundedCornerShape(6.dp))
-            .border(1.dp, Color(0xFF284754), RoundedCornerShape(6.dp)).padding(16.dp)
+        // Reserve the gap and bottom inset before sharing the remaining height.
+        // Both panels can grow beyond their minimum for larger text or more credits.
+        val infoHeight = (maxHeight - 22.dp).coerceAtLeast(0.dp)
+        val motionSize = (maxHeight * 0.32f).coerceIn(56.dp, 116.dp)
         val status: @Composable () -> Unit = {
-            Text("DOT CONSOLE", color = DotMatrixCyan, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                DotConsoleStatusMotion(activity, accent)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(activityTitle, color = accent, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                    Text(remoteBridge.message, color = TextPrimary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                }
+            DotConsoleStatusMotion(activity, accent, Modifier.size(motionSize))
+            val title = when (activity) {
+                "running" -> "Codex 작업 중"
+                "connecting" -> "Codex 연결 중"
+                "completed" -> "Codex 작업 완료"
+                "failed" -> "작업 오류"
+                "waitingForApproval" -> "승인 대기"
+                else -> "대기 중"
             }
-            StatusLine("MAC LINK", if (remoteBridge.connectionState == RemoteConnectionState.Connected) DotMatrixCyan else TextMuted)
-            StatusLine("CODEX SERVER", if (remoteBridge.codexConnected) DotMatrixLime else TextMuted)
+            Text(title, color = TextPrimary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            if (activityTitle != title) {
+                Text(activityTitle, color = accent, fontSize = 12.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
+            }
+            val detail = remoteBridge.message
+            if (detail.isNotBlank() && detail.replace(" ", "") != title.replace(" ", "")) {
+                Text(detail, color = TextPrimary, fontSize = 13.sp, textAlign = TextAlign.Center)
+            }
+            val linked = remoteBridge.connectionState == RemoteConnectionState.Connected
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                StatusLine(if (linked) "Mac 연결됨" else "Mac 미연결", if (linked) Green else TextMuted)
+                StatusLine(if (remoteBridge.codexConnected) "Codex 연결됨" else "Codex 미연결",
+                    if (remoteBridge.codexConnected) Green else TextMuted)
+            }
             remoteBridge.pendingApproval?.let { approval ->
                 ApprovalPrompt(approval) { decision, requestKey -> remoteBridge.sendCodexApproval(decision, requestKey) }
             }
@@ -2678,20 +2776,32 @@ private fun DotConsoleStatusPage(
                 DotConsoleResetCredits(remoteBridge.resetCredits, nowEpochSeconds)
             }
         } else {
-            Row(Modifier.fillMaxSize().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Column(Modifier.weight(0.38f).fillMaxHeight().then(panel)
-                    .then(if (remoteBridge.pendingApproval != null) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-                    verticalArrangement = Arrangement.spacedBy(18.dp)) { status() }
-                Column(Modifier.weight(0.62f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxSize().padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(0.36f).fillMaxHeight().consolePanel()
+                    .clip(ConsoleShape).drawBehind {
+                        val pitch = 10.dp.toPx()
+                        for (y in 0..(size.height / pitch).toInt()) {
+                            for (x in 0..(size.width / pitch).toInt()) {
+                                drawCircle(ConsoleFrame, 0.65.dp.toPx(), Offset(x * pitch, y * pitch))
+                            }
+                        }
+                    }.verticalScroll(rememberScrollState()).padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically)) { status() }
+                Column(Modifier.weight(0.64f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = infoHeight * 0.55f).height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         DotConsoleUsageCard("5시간 한도", remoteBridge.fiveHourRemainingPercent,
                             remoteBridge.fiveHourResetsAt, false, nowEpochSeconds, DotMatrixCyan,
-                            compact = true, modifier = Modifier.weight(1f).fillMaxHeight())
+                            modifier = Modifier.weight(1f).fillMaxHeight())
                         DotConsoleUsageCard("주간 한도", remoteBridge.remainingPercent,
                             remoteBridge.resetsAt, true, nowEpochSeconds, DotMatrixPurple,
-                            compact = true, modifier = Modifier.weight(1f).fillMaxHeight())
+                            modifier = Modifier.weight(1f).fillMaxHeight())
                     }
-                    DotConsoleResetCredits(remoteBridge.resetCredits, nowEpochSeconds, compact = true)
+                    DotConsoleResetCredits(remoteBridge.resetCredits, nowEpochSeconds,
+                        modifier = Modifier.heightIn(min = infoHeight * 0.45f))
                 }
             }
         }
@@ -2699,34 +2809,28 @@ private fun DotConsoleStatusPage(
 }
 
 @Composable
-private fun DotConsoleResetCredits(credits: List<Double>?, nowEpochSeconds: Long, compact: Boolean = false) {
+private fun DotConsoleResetCredits(
+    credits: List<Double>?, nowEpochSeconds: Long, compact: Boolean = false, modifier: Modifier = Modifier
+) {
+    val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val available = credits?.filter { it > nowEpochSeconds }?.sorted()
-    Column(Modifier.fillMaxWidth()
-        .background(Color(0xFF0D1822), RoundedCornerShape(6.dp))
-        .border(1.dp, Color(0xFF284754), RoundedCornerShape(6.dp))
-        .padding(horizontal = if (compact) 10.dp else 16.dp, vertical = if (compact) 8.dp else 16.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically) {
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                Canvas(Modifier.size(12.dp)) {
-                    val pitch = size.width / 3
-                    repeat(3) { row ->
-                        repeat(3) { column ->
-                            drawCircle(DotMatrixLime, pitch * 0.25f, Offset((column + 0.5f) * pitch, (row + 0.5f) * pitch))
-                        }
-                    }
-                }
-                Text("재설정권", color = TextPrimary, fontSize = if (compact) 11.sp else 14.sp, fontWeight = FontWeight.Bold)
-            }
+    Column(modifier.fillMaxWidth().consolePanel()
+        .then(if (isPortrait) Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()) else Modifier)
+        .padding(horizontal = if (compact) 11.dp else 16.dp, vertical = if (compact) 6.dp else 16.dp),
+        verticalArrangement = if (compact) Arrangement.spacedBy(3.dp) else Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.ConfirmationNumber, null, tint = DotMatrixLime, modifier = Modifier.size(17.dp))
+            Spacer(Modifier.width(7.dp))
+            Text("재설정권", Modifier.weight(1f), color = DotMatrixLime,
+                fontSize = if (compact) 13.sp else 16.sp, fontWeight = FontWeight.Bold)
             Text(available?.let { "${it.size}개" } ?: "—", color = DotMatrixLime,
-                fontSize = if (compact) 16.sp else 22.sp, fontFamily = FontFamily.Monospace)
+                fontSize = if (compact) 15.sp else 17.sp, fontWeight = FontWeight.SemiBold)
         }
         if (available.isNullOrEmpty()) {
             Text(if (available == null) "정보 확인 중" else "사용 가능한 재설정권 없음", color = TextMuted, fontSize = 12.sp)
         } else {
             available.forEach { expiresAt ->
-                UsageResetInfo(expiresAt, true, nowEpochSeconds, TextPrimary, DotMatrixLime)
+                ConsoleTimeRow(expiresAt, true, nowEpochSeconds, credit = true, compact = compact)
             }
         }
     }
@@ -2734,29 +2838,48 @@ private fun DotConsoleResetCredits(credits: List<Double>?, nowEpochSeconds: Long
 
 @Composable
 private fun DotConsoleUsageCard(label: String, remaining: Int?, resetAt: Double?, includeDate: Boolean, nowEpochSeconds: Long, accent: Color, compact: Boolean = false, modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxWidth()
-        .background(Color(0xFF0D1822), RoundedCornerShape(6.dp))
-        .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-        .padding(horizontal = if (compact) 10.dp else 16.dp, vertical = if (compact) 8.dp else 16.dp),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 12.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, color = TextPrimary, fontSize = if (compact) 11.sp else 14.sp, fontWeight = FontWeight.Bold)
-            Text(remaining?.let { "$it%" } ?: "—", color = accent, fontSize = if (compact) 18.sp else 26.sp, fontFamily = FontFamily.Monospace)
+    Column(modifier.fillMaxWidth().consolePanel()
+        .padding(horizontal = if (compact) 11.dp else 14.dp, vertical = if (compact) 6.dp else 20.dp),
+        verticalArrangement = if (compact) Arrangement.spacedBy(5.dp) else Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("$label 잔여", Modifier.weight(1f), color = TextPrimary,
+                fontSize = if (compact) 13.sp else 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(remaining?.let { "$it%" } ?: "—", color = accent,
+                fontSize = if (compact) 19.sp else 31.sp, fontWeight = FontWeight.Bold)
         }
-        Canvas(Modifier.fillMaxWidth().height(if (compact) 10.dp else 22.dp)) {
+        Canvas(Modifier.fillMaxWidth().height(if (compact) 7.dp else 12.dp)) {
             val columns = 32
             val pitch = size.width / columns
             val filled = ((remaining ?: 0).coerceIn(0, 100) * columns / 100f).roundToInt()
-            repeat(2) { row ->
-                repeat(columns) { column ->
-                    drawCircle(if (column < filled) accent else Color(0xFF203440),
-                        minOf(pitch * 0.3f, size.height / 5),
-                        Offset((column + 0.5f) * pitch, (row + 0.5f) * size.height / 2))
-                }
+            repeat(columns) { column ->
+                drawRect(if (column < filled) accent else ConsoleFrame,
+                    Offset(column * pitch, 0f), Size(pitch * 0.74f, size.height))
             }
         }
-        UsageResetInfo(resetAt, includeDate, nowEpochSeconds, accent, TextPrimary)
+        ConsoleTimeRow(resetAt, includeDate, nowEpochSeconds, credit = false, compact = compact)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ConsoleTimeRow(timestamp: Double?, includeDate: Boolean, now: Long, credit: Boolean, compact: Boolean) {
+    val time = formatResetTime(timestamp, includeDate)
+    val duration = formatRemainingDuration(timestamp, now).replace("+", " ")
+    val size = if (compact) 14.sp else 13.sp
+    val divider = if (credit) Modifier.drawBehind {
+        drawLine(ConsoleFrame, Offset.Zero, Offset(this.size.width, 0f), 1.dp.toPx())
+    }.padding(top = if (compact) 3.dp else 8.dp) else Modifier
+    FlowRow(Modifier.fillMaxWidth().then(divider), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(when {
+            time == "—" -> "정보 확인 중"
+            credit -> "$time 만료"
+            else -> "$time 재설정"
+        }, Modifier.padding(end = 5.dp), color = TextPrimary, fontSize = size)
+        Text(when {
+            duration == "—" || duration == "곧 갱신" -> duration
+            credit -> "$duration 남음"
+            else -> "$duration 후"
+        }, color = if (credit) DotMatrixLime else TextPrimary, fontSize = size)
     }
 }
 
@@ -3116,10 +3239,11 @@ private fun PixelQuestCodexStatusPage(
 
 @Composable
 private fun ResetCreditList(credits: List<Double>?, nowEpochSeconds: Long) {
+    val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val available = credits?.filter { it > nowEpochSeconds }
     Column(
         Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(if (isPortrait) 1.dp else 6.dp)
     ) {
         if (available.isNullOrEmpty()) {
             Text(if (available == null) "재설정권 정보 확인 중" else "사용 가능한 재설정권 없음", color = TextMuted, fontSize = 12.sp)
@@ -3394,14 +3518,14 @@ private fun PixelQuestUsageProgress(
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun UsageResetInfo(resetAt: Double?, includeDate: Boolean, nowEpochSeconds: Long, timeColor: Color = PixelQuestMuted, remainingColor: Color = PixelQuestGold) {
+private fun UsageResetInfo(resetAt: Double?, includeDate: Boolean, nowEpochSeconds: Long, timeColor: Color = PixelQuestMuted, remainingColor: Color = PixelQuestGold, compact: Boolean = false) {
     val fontSize = if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT) PortraitUsageResetFontSize else LandscapeUsageResetFontSize
     FlowRow(
         modifier = Modifier.fillMaxWidth()
             .drawBehind { drawLine(timeColor.copy(alpha = 0.25f), Offset.Zero, Offset(size.width, 0f), 1.dp.toPx()) }
-            .padding(top = 8.dp),
+            .padding(top = if (compact) 1.dp else 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 4.dp)
     ) {
         Text(
             formatResetTime(resetAt, includeDate),

@@ -101,6 +101,7 @@ final class CodexActivityController {
     func updateAppServerActivity(_ activity: CodexActivity) {
         appServerActivity = activity
         if activity == .completed || activity == .failed {
+            desktopMonitor?.scanActiveTranscripts()
             scheduleDesktopCompletionFallback()
         }
         // Do not cancel the fallback when the App Server repeats a stale
@@ -342,20 +343,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return intersection.isEmpty ? 0 : intersection.width * intersection.height
             }
             if let screen = screens.max(by: { overlap($0) < overlap($1) }), overlap(screen) > 0 {
-                let width = min(size.width, screen.width)
-                let height = min(size.height, screen.height)
-                return NSRect(
-                    x: min(max(proposed.minX, screen.minX), screen.maxX - width),
-                    y: min(max(topLeft.y - height, screen.minY), screen.maxY - height),
-                    width: width,
-                    height: height
-                )
+                return clampedMainWindowFrame(size: size, topLeft: topLeft, screen: screen)
             }
         }
         let screen = defaultScreen.insetBy(dx: 18, dy: 18)
         let width = min(size.width, screen.width)
         let height = min(size.height, screen.height)
         return NSRect(x: screen.midX - width / 2, y: screen.midY - height / 2, width: width, height: height)
+    }
+
+    static func clampedMainWindowFrame(size: NSSize, topLeft: NSPoint, screen: NSRect) -> NSRect {
+        let width = min(size.width, screen.width)
+        let height = min(size.height, screen.height)
+        return NSRect(x: min(max(topLeft.x, screen.minX), screen.maxX - width),
+                      y: min(max(topLeft.y - height, screen.minY), screen.maxY - height),
+                      width: width, height: height)
     }
 
     func showMainWindow() {

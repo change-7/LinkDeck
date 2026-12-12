@@ -4,6 +4,15 @@ import XCTest
 
 @MainActor
 final class ChatGPTTunnelPersistenceTests: XCTestCase {
+    func testHealthProbeReturnsWhenExecutableDoesNotExit() async {
+        let began = ContinuousClock.now
+        let ready = await ChatGPTTunnelController.probeHealth(
+            executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["2"], timeout: .milliseconds(100)
+        )
+        XCTAssertFalse(ready)
+        XCTAssertLessThan(began.duration(to: .now), .seconds(1))
+    }
+
     func testUnexpectedExitRetriesWithCappedBackoffAndKeepsOneOwner() async throws {
         let controller = makeController()
         var attempts = 0

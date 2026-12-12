@@ -2,6 +2,97 @@ import XCTest
 @testable import ChatGPTMicroLaunchpad
 
 @MainActor
+final class CodexAppServerRecoveryTests: XCTestCase {
+    private let fixture = """
+        import json, sys
+        reads = 0
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request.get('method')
+            if method == 'initialize':
+                print(json.dumps({'id': request['id'], 'result': {}}), flush=True)
+            elif method == 'account/rateLimits/read':
+                reads += 1
+                if reads > 1:
+                    print(json.dumps({'id': request['id'], 'result': {'rateLimits': {'primary': {'usedPercent': 12, 'windowDurationMins': 300}}}}), flush=True)
+        """
+
+    func testMissingUsageReplyDoesNotBlockNextRefresh() async throws {
+        let client = makeClient(fixture)
+        defer { client.disconnect() }
+        client.connect()
+        try await waitUntil { client.isConnected }
+        try await Task.sleep(for: .milliseconds(400))
+        client.refreshWeeklyUsage()
+        try await waitUntil { client.fiveHourUsage != nil }
+        XCTAssertTrue(client.isConnected)
+    }
+
+    func testOldProcessExitCannotClearReplacementConnection() async throws {
+        let delayedExit = fixture.replacingOccurrences(of: "import json, sys", with: """
+            import json, sys, signal, time
+            def stop(_signum, _frame):
+                time.sleep(0.6)
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, stop)
+            """)
+        let client = makeClient(delayedExit)
+        defer { client.disconnect() }
+        client.connect()
+        try await waitUntil { client.isConnected }
+
+        client.disconnect()
+        client.connect()
+        try await waitUntil { client.isConnected }
+        try await Task.sleep(for: .milliseconds(800))
+        XCTAssertTrue(client.isConnected)
+    }
+
+    func testSilentHandshakeLeavesConnectingState() async throws {
+        let client = makeClient("import sys\nfor line in sys.stdin: pass")
+        defer { client.disconnect() }
+        client.connect()
+        try await waitUntil { client.activity == .failed }
+        XCTAssertFalse(client.isConnected)
+    }
+
+    func testExpiredThreadStartDoesNotLaunchTurnOnLateReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let turnMarker = directory.appendingPathComponent("turn-started")
+        let source = fixture.replacingOccurrences(of: "import json, sys", with: "import json, sys, time") + "\n" + """
+                elif method == 'thread/start':
+                    time.sleep(0.9)
+                    print(json.dumps({'id': request['id'], 'result': {'thread': {'id': 'late-thread'}}}), flush=True)
+                elif method == 'turn/start':
+                    with open(sys.argv[1], 'a') as marker:
+                        marker.write('turn')
+            """
+        let client = makeClient(source, extraArguments: [turnMarker.path])
+        defer { client.disconnect() }
+        client.connect()
+        try await waitUntil { client.isConnected }
+        client.startTask(prompt: "Test", workingDirectory: directory.path)
+        try await waitUntil { client.activity == .failed }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: turnMarker.path))
+        XCTAssertTrue(client.isConnected)
+    }
+
+    private func makeClient(_ source: String, extraArguments: [String] = []) -> CodexAppServerClient {
+        CodexAppServerClient(launch: (URL(fileURLWithPath: "/usr/bin/python3"), ["-c", source] + extraArguments),
+                             requestTimeout: .milliseconds(250))
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1.5))
+        while !condition(), .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition())
+    }
+}
+
+@MainActor
 final class CodexAppServerLaunchLifecycleTests: XCTestCase {
     func testAutomaticReconnect_whenAppServerReceivesSIGTERM_retriesOnlyUnexpectedSignalTermination() {
         // Given / When / Then
