@@ -36,7 +36,12 @@ final class LaunchpadStore {
         customInstructionsRevision = UUID()
     }
 
-    init(preferences: UserDefaults = UserDefaults(suiteName: "com.pdg.chatgpt-micro-launchpad.native") ?? .standard) {
+    convenience init() {
+        self.init(preferences: UserDefaults(suiteName: "com.pdg.chatgpt-micro-launchpad.native") ?? .standard,
+                  phonePages: SmartphoneDefaults.persistedPages())
+    }
+
+    init(preferences: UserDefaults, phonePages: [SmartphonePage]? = nil) {
         self.preferences = preferences
         customInstructions = CustomInstructions.load(from: preferences)
         codexCompletionSounds = CodexCompletionSoundLibrary(preferences: preferences)
@@ -62,7 +67,7 @@ final class LaunchpadStore {
         let didSynchronizeCommonSideButtons = commonSideButtonPages != loadedPages
         loadedPages = commonSideButtonPages
         pages = loadedPages
-        smartphonePages = SmartphoneDefaults.persistedPages(from: preferences)
+        smartphonePages = phonePages ?? SmartphoneDefaults.persistedPages(from: preferences)
         motionPresets = (try? preferences.data(forKey: motionStorageKey)
             .flatMap { try JSONDecoder().decode([MotionPreset].self, from: $0) }) ?? []
         let savedPresetIDs = (try? preferences.data(forKey: codexMotionStorageKey)

@@ -27,6 +27,7 @@ struct AppSettingsView: View {
         HStack(spacing: 2) {
             tabButton(.general, title: AppText.generalSettings, systemImage: "gearshape")
             tabButton(.githubRepositories, title: AppText.githubRepositoryManagement, systemImage: "folder.badge.gearshape")
+            tabButton(.backup, title: "백업 및 복원", systemImage: "externaldrive")
         }
         .frame(maxWidth: .infinity)
         .padding(4)
@@ -39,6 +40,8 @@ struct AppSettingsView: View {
     @ViewBuilder
     private var selectedContent: some View {
         switch selectedTab {
+        case .backup:
+            SettingsBackupView(store: store)
         case .general:
             GeneralSettingsView(store: store)
         case .githubRepositories:
@@ -75,6 +78,7 @@ struct AppSettingsView: View {
 
 private enum SettingsTab: Hashable {
     case general
+    case backup
     case githubRepositories
 }
 

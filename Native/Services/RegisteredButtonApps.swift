@@ -47,6 +47,6 @@ enum RegisteredButtonApps {
         } else {
             pages = PadDefaults.pages()
         }
-        return identifiers(macPages: pages, phonePages: SmartphoneDefaults.persistedPages(from: preferences), terminationAllowedOnly: terminationAllowedOnly)
+        return identifiers(macPages: pages, phonePages: SmartphoneDefaults.persistedPages(), terminationAllowedOnly: terminationAllowedOnly)
     }
 }

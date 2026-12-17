@@ -53,6 +53,11 @@ struct LaunchpadBackup: Codable, Hashable {
         guard schemaVersion == Self.currentSchemaVersion else {
             throw LaunchpadBackupError.unsupportedVersion(schemaVersion)
         }
+        try Self.validatePages(launchpadPages, smartphonePages)
+        return self
+    }
+
+    static func validatePages(_ launchpadPages: [LaunchPage], _ smartphonePages: [SmartphonePage]) throws {
         guard launchpadPages.count == PadDefaults.pageNames.count,
               launchpadPages.allSatisfy({ $0.pads.count == 72 }),
               Set(launchpadPages.map(\.id)).count == launchpadPages.count else {
@@ -63,6 +68,5 @@ struct LaunchpadBackup: Codable, Hashable {
               Set(smartphonePages.map(\.id)).count == smartphonePages.count else {
             throw LaunchpadBackupError.invalidSmartphonePageShape
         }
-        return self
     }
 }

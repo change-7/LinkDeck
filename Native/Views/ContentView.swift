@@ -112,7 +112,7 @@ struct ContentView: View {
             )
         }
         .sheet(isPresented: $showingBackupRestore) {
-            BackupRestoreView(store: store)
+            BackupRestoreView(store: store, folderSyncStore: folderSyncStore)
         }
         .sheet(isPresented: $showingFolderSyncSettings) {
             AppSettingsView(store: folderSyncStore)

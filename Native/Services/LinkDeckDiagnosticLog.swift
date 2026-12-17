@@ -213,6 +213,32 @@ final class LinkDeckDiagnosticLog: @unchecked Sendable {
         consumeTunnelOutput(Data([10]))
     }
 
+    // Serialize with both queued events and rotation by other LinkDeck processes.
+    func withArchiveLock<T>(_ body: () throws -> T) throws -> T {
+        try writer.sync {
+            try prepare()
+            let descriptor = open(directory.appendingPathComponent(".writer.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(descriptor) }
+            guard flock(descriptor, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { flock(descriptor, LOCK_UN) }
+            return try body()
+        }
+    }
+
+    var archiveFiles: [URL] { (0..<fileLimit).map(file) }
+
+    // Caller holds withArchiveLock for the entire snapshot or restore.
+    func archivedEvents() throws -> [String: Data] {
+        var result = [String: Data]()
+        for url in archiveFiles where FileManager.default.fileExists(atPath: url.path) {
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
+            result[url.lastPathComponent] = try Data(contentsOf: url)
+        }
+        return result
+    }
+
     func waitForPendingWrites() {
         writer.sync {}
     }

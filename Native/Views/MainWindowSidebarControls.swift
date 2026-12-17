@@ -103,7 +103,7 @@ struct MainSidebarFooter: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("설정·버튼 백업 및 복구")
-            .help("휴대폰 버튼과 저장된 설정을 백업하거나 복구합니다.")
+            .help("전체 설정을 내보내거나 백업에서 복원합니다.")
 
             Button(action: onOpenCodexSettings) {
                 Image(systemName: "gearshape")

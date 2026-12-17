@@ -3,6 +3,30 @@ import XCTest
 @testable import ChatGPTMicroLaunchpad
 
 final class CodexCompletionSoundLibraryTests: XCTestCase {
+    func testRecoversUnindexedAudioWithoutChangingSelections() throws {
+        let domain = "SoundRecovery.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let id = UUID().uuidString.lowercased()
+        let file = root.appendingPathComponent(id + ".wav")
+        try Data([1, 2, 3]).write(to: file)
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(UUID().uuidString + ".wav"), withDestinationURL: file)
+        let sounds = CodexCompletionSoundLibrary(preferences: defaults, storageDirectory: root)
+        XCTAssertEqual(sounds.options.filter { $0.title.hasPrefix("복구된 음성") }.map(\.id), [id])
+        XCTAssertEqual(sounds.previewURL(for: id)?.path, file.path)
+        XCTAssertFalse(sounds.approvalSoundConfigured)
+        let completion = sounds.selectedSoundID
+        sounds.selectApprovalSound(id)
+        let saved = CodexCompletionSoundLibrary(preferences: defaults, storageDirectory: root)
+        XCTAssertEqual(saved.selectedSoundID, completion)
+        XCTAssertEqual(saved.selectedApprovalSoundID, id)
+    }
+
     func testImportSound_whenWavIsAdded_selectsAndPreparesItForPhoneSync() throws {
         let testRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CodexCompletionSoundLibraryTests-\(UUID().uuidString)", isDirectory: true)

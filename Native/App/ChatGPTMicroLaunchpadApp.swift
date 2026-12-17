@@ -28,6 +28,12 @@ struct ChatGPTMicroLaunchpadApp: App {
             CommandMenu("LinkDeck") {
                 Button("설정 창 열기") { appDelegate.showMainWindow() }
                     .keyboardShortcut(",", modifiers: [.command])
+                Menu("백업 및 복원") {
+                    Button("설정 내보내기…") { SettingsTransfer.exportFile() }
+                    Button("설정 가져오기…") { SettingsTransfer.importFile(folderSyncStore) }
+                    Button("자동 백업 폴더 지정…") { SettingsTransfer.chooseDirectory() }
+                    Button("자동 백업 폴더 열기") { SettingsTransfer.showBackups() }
+                }
                 Button("API 앱 상태창 전환") { appDelegate.toggleAPIAppsWidget() }
                 Button("단축키 권한 요청") { runner.requestAccessibilityPermission() }
             }

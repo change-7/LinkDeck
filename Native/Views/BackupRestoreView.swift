@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 struct BackupRestoreView: View {
     @Bindable var store: LaunchpadStore
+    let folderSyncStore: FolderPairStore
+    @State private var legacy = false
     @Environment(\.dismiss) private var dismiss
     @State private var statusMessage = ""
     @State private var errorMessage = ""
@@ -13,13 +15,38 @@ struct BackupRestoreView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Label("설정·버튼 백업/복구", systemImage: "externaldrive")
+                Label("백업 및 복원", systemImage: "externaldrive")
                     .font(.title3.weight(.semibold))
                 Spacer()
                 Button("완료") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             }
 
+            Picker("백업 범위", selection: $legacy) {
+                Text("전체 설정").tag(false)
+                Text("버튼과 모션만 · JSON").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if legacy {
+                legacyContent
+            } else {
+                SettingsBackupView(store: folderSyncStore)
+            }
+        }
+        .padding(22)
+        .frame(width: 620, height: 610, alignment: .topLeading)
+        .alert("현재 설정을 백업으로 교체할까요?", isPresented: $showingRestoreConfirmation) {
+            Button("복구", role: .destructive) { restoreBackup() }
+            Button("취소", role: .cancel) { pendingRestoreURL = nil }
+        } message: {
+            Text("현재 휴대폰 버튼과 저장된 설정이 백업 파일의 내용으로 바뀝니다.")
+        }
+    }
+
+    private var legacyContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
             Text("휴대폰 버튼과 설정을 JSON 파일로 저장합니다. 이전 런치패드 설정도 복구를 위해 함께 보관합니다.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -39,7 +66,7 @@ struct BackupRestoreView: View {
                 )
             }
 
-            Text("백업 파일에는 API 토큰이나 연결 비밀값을 포함하지 않습니다.")
+            Text("JSON은 암호화되지 않습니다. 명령어나 버튼에 입력한 민감한 정보에 주의하세요.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -54,14 +81,6 @@ struct BackupRestoreView: View {
                     .foregroundStyle(.red)
             }
             Spacer()
-        }
-        .padding(22)
-        .frame(width: 620, height: 300, alignment: .topLeading)
-        .alert("현재 설정을 백업으로 교체할까요?", isPresented: $showingRestoreConfirmation) {
-            Button("복구", role: .destructive) { restoreBackup() }
-            Button("취소", role: .cancel) { pendingRestoreURL = nil }
-        } message: {
-            Text("현재 휴대폰 버튼과 저장된 설정이 백업 파일의 내용으로 바뀝니다.")
         }
     }
 
